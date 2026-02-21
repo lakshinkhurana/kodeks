@@ -1,0 +1,19 @@
+[tool.poetry]
+name = "codin-cool"
+version = "0.1.0"
+description = "AI-powered code review via GitHub App"
+authors = []
+readme = "README.md"
+packages = [{ include = "core" }]
+
+[tool.poetry.dependencies]
+python = "^3.10"
+fastapi = "*"
+uvicorn = { extras = ["standard"], version = "*" }
+PyJWT = { extras = ["crypto"], version = "*" }
+httpx = "*"
+python-dotenv = "*"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

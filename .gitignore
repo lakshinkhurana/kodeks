@@ -1,0 +1,16 @@
+# Secrets — never commit
+*.pem
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env.local
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
