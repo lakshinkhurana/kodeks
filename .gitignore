@@ -17,3 +17,6 @@ venv/
 
 #context
 model-context/*
+
+#docs
+docs/*
