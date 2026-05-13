@@ -14,3 +14,6 @@ venv/
 .vscode/
 *.swp
 .DS_Store
+
+#context
+model-context/*
