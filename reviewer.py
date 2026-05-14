@@ -7,7 +7,16 @@ load_dotenv()
 
 key = os.getenv("AI_AGENT_KEY")
 app=FastAPI()
-prompt=''''''
+prompt='''
+You are a senior software engineer performing a code review.
+Analyze the provided code diff. Look for:
+- Bugs and logical errors
+- Security vulnerabilities
+- Performance issues
+- Code quality and maintainability improvements
+
+Be specific and reference line numbers where applicable. Provide actionable feedback.
+'''
 data=''
 
 class Review:
