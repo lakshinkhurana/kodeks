@@ -46,9 +46,9 @@ def get_installation_token(installation_id: int) -> str:
         "Authorization": f"Bearer {jwt_token}",
         "Accept": "application/vnd.github+json",
     }
-    with httpx.post(url, headers=headers) as resp:
-        resp.raise_for_status()
-        data = resp.json()
+    resp = httpx.post(url, headers=headers)
+    resp.raise_for_status()
+    data = resp.json()
     token = data.get("token")
     if not token:
         raise RuntimeError("GitHub did not return an access token")

@@ -4,6 +4,9 @@ import json
 import logging
 import os
 
+#ngrok http --domain=peridial-inconstantly-debbi.ngrok-free.dev 8000
+#py -m uvicorn main:app --port 8000 --reload
+
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 

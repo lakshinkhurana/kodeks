@@ -20,15 +20,11 @@ def fetch_pr_diff(token: str, owner: str, repo: str, pr_number: int) -> str | No
         "Accept": "application/vnd.github.diff",
     }
     try:
-        with httpx.get(url, headers=headers) as resp:
-            if resp.status_code >= 400:
-                logger.warning(
-                    "GitHub API error fetching PR diff: %s %s",
-                    resp.status_code,
-                    resp.text[:500],
-                )
-                return None
-            return resp.text
+        resp = httpx.get(url, headers=headers)
+        if resp.status_code >= 400:
+            logger.warning("GitHub API error fetching PR diff: %s %s", resp.status_code, resp.text[:500])
+            return None
+        return resp.text
     except httpx.HTTPError as e:
         logger.warning("HTTP error fetching PR diff: %s", e)
         return None

@@ -1,6 +1,6 @@
 from dotenv import load_dotenv
 import os
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 import requests
 
 load_dotenv()
@@ -17,6 +17,8 @@ Analyze the provided code diff. Look for:
 
 Be specific and reference line numbers where applicable. Provide actionable feedback.
 '''
+
+#TO DO : diff is done , finish reviewer.py and send to llm now , edit prompt and test
 data=''
 
 class Review:
@@ -24,12 +26,21 @@ class Review:
         self.key=key
 
     @app.post("/review")
-    def sendRequest(self,key,prompt=prompt,data:dict=data):
-        text=data.get("text")
-        return {
-            "message":"Information Recieved",
-            "recieved_text":text
+    def sendRequest(self, key, prompt=prompt, data: dict = data):
+        url = os.getenv("URL")
+
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+        payload = {
+            "model": "gemini-3.1-flash",
+            "messages": [{"role": "user", "content": prompt}],
         }
+
+        response = requests.post(url, headers=headers, json=payload)
+
+        result = response.json()
+
+        return {"response": result["choices"][0]["message"]["content"]}
 
 
 
