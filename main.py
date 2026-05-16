@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 
 from core.github_api import fetch_pr_diff
 from core.github_auth import get_installation_token
+from reviewer import sendRequest
 
 load_dotenv()
 
@@ -81,6 +82,8 @@ async def webhook(request: Request):
     diff = fetch_pr_diff(token, owner, repo, pr_number)
     if diff:
         print(diff)
+        print("\n\nSending for review")
+        sendRequest(token, owner, repo, pr_number)
     else:
         logger.warning("No diff returned for %s PR #%s", full_name, pr_number)
 
