@@ -48,12 +48,10 @@ def sendRequest(token: str, owner: str, repo: str, pr_number: int):
         }
 
     headers = {
-        "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json"
     }
 
     payload = {
-        "model": "gemini-3.1-flash",
         "contents": [
             {
                 "role": "user",
@@ -69,7 +67,7 @@ def sendRequest(token: str, owner: str, repo: str, pr_number: int):
     try:
 
         response = requests.post(
-            URL,
+            f"{URL}?key={API_KEY}",
             headers=headers,
             json=payload,
             timeout=30
