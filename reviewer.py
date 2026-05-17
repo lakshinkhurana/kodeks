@@ -1,11 +1,11 @@
 from dotenv import load_dotenv
 import os
-from fastapi import FastAPI
+from fastapi import FastAPI , HTTPException
 import requests
-
+from core.github_api import fetch_pr_diff
 load_dotenv()
 
-key = os.getenv("AI_AGENT_KEY")
+API_KEY= os.getenv("AI_AGENT_KEY")
 app=FastAPI()
 prompt='''
 You are a senior software engineer performing a code review.
@@ -16,31 +16,83 @@ Analyze the provided code diff. Look for:
 - Code quality and maintainability improvements
 
 Be specific and reference line numbers where applicable. Provide actionable feedback.
+
+PR DIFF:
+
 '''
 
 #TO DO : diff is done , finish reviewer.py and send to llm now , edit prompt and test
 data=''
 
-class Review:
-    def __init__(self,key):
-        self.key=key
+def verifyDiff(token: str, owner: str, repo: str, pr_number: int):
+    try:
+        pr_diff=fetch_pr_diff(token,owner,repo,pr_number)
+        if not pr_diff or not pr_diff.strip():
+            return "no diff to be evaluated"
 
-    @app.post("/review")
-    def sendRequest(self, key, prompt=prompt, data: dict = data):
-        url = os.getenv("URL")
+        final_prompt=prompt+pr_diff
+        return final_prompt
+    except Exception as e:
+        print("Unknown Error",e)        
 
-        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+URL = os.getenv("URL")
 
-        payload = {
-            "model": "gemini-3.1-flash",
-            "messages": [{"role": "user", "content": prompt}],
+@app.post("/review")
+def sendRequest(token: str, owner: str, repo: str, pr_number: int):
+
+    final_prompt = verifyDiff(token, owner, repo, pr_number)
+
+    if final_prompt is None:
+        return {
+            "error": "No Diff to be evaluated"
         }
 
-        response = requests.post(url, headers=headers, json=payload)
+    headers = {
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": final_prompt
+                    }
+                ]
+            }
+        ]
+    }
+
+    try:
+
+        response = requests.post(
+            f"{URL}?key={API_KEY}",
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+
+        print(response.status_code)
+        print(response.text)
+
+        resp_code = response.status_code
+
+        if resp_code >= 400:
+            raise HTTPException(
+                status_code=resp_code,
+                detail=f"Error Code : {resp_code}\nServer Response : {response.text}"
+            )
 
         result = response.json()
 
-        return {"response": result["choices"][0]["message"]["content"]}
+        return {
+            "response": result["candidates"][0]["content"]["parts"][0]["text"]
+        }
 
+    except Exception as e:
+        return {
+            "error": str(e)
+        }
 
 

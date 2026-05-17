@@ -6,12 +6,14 @@ import os
 
 #ngrok http --domain=peridial-inconstantly-debbi.ngrok-free.dev 8000
 #py -m uvicorn main:app --port 8000 --reload
+#got the pr connected and comment through ai end to end in terminal , now task is to study this result and find out how to parse it and comment on the repo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 
 from core.github_api import fetch_pr_diff
 from core.github_auth import get_installation_token
+from reviewer import sendRequest
 
 load_dotenv()
 
@@ -81,6 +83,8 @@ async def webhook(request: Request):
     diff = fetch_pr_diff(token, owner, repo, pr_number)
     if diff:
         print(diff)
+        print("\n\nSending for review")
+        sendRequest(token, owner, repo, pr_number)
     else:
         logger.warning("No diff returned for %s PR #%s", full_name, pr_number)
 
