@@ -1,12 +1,12 @@
 from dotenv import load_dotenv
 import os
-from fastapi import FastAPI , HTTPException
+from fastapi import HTTPException
 import requests
 from core.github_api import fetch_pr_diff
 load_dotenv()
 
 API_KEY= os.getenv("AI_AGENT_KEY")
-app=FastAPI()
+
 prompt='''
 You are a senior software engineer performing a code review.
 Analyze the provided code diff. Look for:
@@ -16,6 +16,15 @@ Analyze the provided code diff. Look for:
 - Code quality and maintainability improvements
 
 Be specific and reference line numbers where applicable. Provide actionable feedback.
+
+You must respond ONLY in valid JSON format matching this schema:
+[
+  {
+    "file": "path/to/file.py",
+    "line": 42,
+    "comment": "Your review comment here"
+  }
+]
 
 PR DIFF:
 
@@ -37,7 +46,6 @@ def verifyDiff(token: str, owner: str, repo: str, pr_number: int):
 
 URL = os.getenv("URL")
 
-@app.post("/review")
 def sendRequest(token: str, owner: str, repo: str, pr_number: int):
 
     final_prompt = verifyDiff(token, owner, repo, pr_number)

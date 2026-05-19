@@ -9,7 +9,7 @@ import os
 #got the pr connected and comment through ai end to end in terminal , now task is to study this result and find out how to parse it and comment on the repo
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request , BackgroundTasks
 
 from core.github_api import fetch_pr_diff
 from core.github_auth import get_installation_token
@@ -41,7 +41,7 @@ def _verify_webhook_signature(body: bytes, signature_header: str | None, secret:
 
 
 @app.post("/webhook")
-async def webhook(request: Request):
+async def webhook(request: Request , background_tasks : BackgroundTasks):
     body = await request.body()
     payload = json.loads(body) if body else {}
 
@@ -84,7 +84,8 @@ async def webhook(request: Request):
     if diff:
         print(diff)
         print("\n\nSending for review")
-        sendRequest(token, owner, repo, pr_number)
+        background_tasks.add_task(sendRequest, token, owner, repo, pr_number)
+        return {"status": "ok"}
     else:
         logger.warning("No diff returned for %s PR #%s", full_name, pr_number)
 
