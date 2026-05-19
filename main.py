@@ -6,7 +6,7 @@ import os
 
 #ngrok http --domain=peridial-inconstantly-debbi.ngrok-free.dev 8000
 #py -m uvicorn main:app --port 8000 --reload
-#got the pr connected and comment through ai end to end in terminal , now task is to study this result and find out how to parse it and comment on the repo
+#implemented 1-4 from inmprovements.md now todo is 5 and 6 and then continue with architecture.md
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request , BackgroundTasks
