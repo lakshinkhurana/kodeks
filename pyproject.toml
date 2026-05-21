@@ -13,6 +13,7 @@ uvicorn = { extras = ["standard"], version = "*" }
 PyJWT = { extras = ["crypto"], version = "*" }
 httpx = "*"
 python-dotenv = "*"
+requests = "*"
 
 [build-system]
 requires = ["poetry-core"]
