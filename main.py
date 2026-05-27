@@ -5,7 +5,7 @@ import logging
 import os
 
 #ngrok http --domain=peridial-inconstantly-debbi.ngrok-free.dev 8000
-#py -m uvicorn main:app --port 8000 --reload
+#docker run -p 8000:8000 codin-cool
 #now todo is 5 and 6 and then continue with architecture.md
 
 from dotenv import load_dotenv
