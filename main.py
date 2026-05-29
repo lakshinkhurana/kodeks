@@ -49,6 +49,7 @@ def _verify_webhook_signature(body: bytes, signature_header: str | None, secret:
 
 @app.post("/webhook")
 async def webhook(request: Request , background_tasks : BackgroundTasks):
+    logger.info(f"Received webhook action: {request}")
     body = await request.body()
     payload = json.loads(body) if body else {}
 
