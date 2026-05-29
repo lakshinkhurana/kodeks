@@ -10,10 +10,13 @@ import os
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request , BackgroundTasks
+from fastapi.templating import Jinja2Templates
 
 from core.github_api import fetch_pr_diff
 from core.github_auth import get_installation_token
 from reviewer import sendRequest
+
+templates = Jinja2Templates(directory="templates")
 
 load_dotenv()
 
@@ -22,7 +25,11 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI()
 
+@app.get("/")
+async def index(request: Request):
+    return templates.TemplateResponse(request=request, name="index.html")
 
+    
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:
     """Verify X-Hub-Signature-256. Returns True if valid or if no secret (skip verification)."""
     if not secret:
