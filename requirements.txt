@@ -4,3 +4,4 @@ PyJWT[crypto]
 httpx
 python-dotenv
 requests
+jinja2
