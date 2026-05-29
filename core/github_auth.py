@@ -9,23 +9,14 @@ import jwt
 
 _token_cache = {}
 
-def _load_private_key() -> bytes:
-    path = os.getenv("PRIVATE_KEY_PATH")
-    if not path:
-        raise ValueError("PRIVATE_KEY_PATH environment variable is not set")
-    key_path = Path(path)
-    if not key_path.is_absolute():
-        key_path = Path.cwd() / path
-    if not key_path.exists():
-        raise FileNotFoundError(f"Private key file not found: {key_path}")
-    return key_path.read_bytes()
-
 
 def _create_jwt() -> str:
     app_id = os.getenv("APP_ID")
     if not app_id:
         raise ValueError("APP_ID environment variable is not set")
-    private_key = _load_private_key()
+    private_key = os.getenv("PRIVATE_KEY")
+    if not private_key:
+        raise ValueError("PRIVATE_KEY environment variable is not set")
     now = int(time.time())
     payload = {
         "iat": now,
