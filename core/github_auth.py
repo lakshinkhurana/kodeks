@@ -8,8 +8,6 @@ import httpx
 import jwt
 
 _token_cache = {}
-
-
 def _create_jwt() -> str:
     app_id = os.getenv("APP_ID")
     if not app_id:

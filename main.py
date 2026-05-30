@@ -54,6 +54,7 @@ async def webhook(request: Request , background_tasks : BackgroundTasks):
 
     # Always return 200 so GitHub does not retry
     action = payload.get("action")
+    logger.info(f"Received webhook action: {action}")
     if action not in ("opened", "synchronize"):
         return {"status": "ok"}
 
