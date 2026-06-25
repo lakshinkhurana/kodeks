@@ -68,26 +68,26 @@ def build_global_graph(all_functions, registry):
                 })
     return edges
 
-def generate_docstring(body_node, code):
-    prompt=f"""Given this Python function, write a single sentence describing what it does. Return only the sentence, nothing else. {code}"""
-    response=""
-    if not URL or not API_KEY:
-        logger.error(
-            "LLM request cannot be sent because URL or AI_AGENT_KEY is missing"
-        )
-        return ReviewResult(success=False, error="LLM configuration is missing")
+def generate_docstring(function_code: str) -> str:
+    prompt = f"""Given this Python function, write a single sentence describing what it does. Return only the sentence, nothing else.
 
+{function_code}"""
+    
+    if not URL or not API_KEY:
+        logger.error("LLM configuration missing")
+        return "No docstring available"
+    
     headers = {"Content-Type": "application/json"}
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+    
     try:
-        response = requests.post(
-            f"{URL}?key={API_KEY}", headers=headers, json=payload, timeout=30
-        )
+        response = requests.post(f"{URL}?key={API_KEY}", headers=headers, json=payload, timeout=30)
         response.raise_for_status()
-    except (ReviewError, LLMResponseError) as e:
-        logger.error(e)
-        return ReviewResult(success=False, error=str(e))
-    return ReviewResult(success=True, error=None, raw_response=response.json())
+        data = response.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception as e:
+        logger.error(f"Docstring generation failed: {e}")
+        return "No docstring available"
 
 def parse_file(filepath):
     with open(filepath, "rb") as f:
