@@ -4,7 +4,7 @@ import os
 import requests
 from dotenv import load_dotenv
 import logging
-from reviewer import API_KEY, ReviewError,LLMResponseError,ReviewResult
+import json
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -68,26 +68,58 @@ def build_global_graph(all_functions, registry):
                 })
     return edges
 
-def generate_docstring(function_code: str) -> str:
-    prompt = f"""Given this Python function, write a single sentence describing what it does. Return only the sentence, nothing else.
+def generate_docstring(prompt_functions: list) -> dict:
+    prompt = f"""
+Given the following Python functions, generate a one-sentence docstring for each.
 
-{function_code}"""
-    
+Return ONLY valid JSON in this exact format:
+
+{{
+    "function_name": "docstring",
+    "another_function": "docstring"
+}}
+
+Do not include markdown, explanations, or any text outside the JSON.
+
+Functions:
+{prompt_functions}
+"""
+
     if not URL or not API_KEY:
         logger.error("LLM configuration missing")
-        return "No docstring available"
-    
+        return {}
+
     headers = {"Content-Type": "application/json"}
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-    
+
     try:
-        response = requests.post(f"{URL}?key={API_KEY}", headers=headers, json=payload, timeout=30)
+        response = requests.post(
+            f"{URL}?key={API_KEY}",
+            headers=headers,
+            json=payload,
+            timeout=30,
+        )
+
+        print(response.status_code)
+        print(response.text)
+
+        print(f"Prompt length: {len(prompt)} characters")
+        
         response.raise_for_status()
+
         data = response.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+        # Remove markdown fences if the model adds them anyway
+        if text.startswith("```"):
+            lines = text.splitlines()
+            text = "\n".join(lines[1:-1])
+
+        return json.loads(text)
+
     except Exception as e:
         logger.error(f"Docstring generation failed: {e}")
-        return "No docstring available"
+        return {}
 
 def parse_file(filepath):
     with open(filepath, "rb") as f:
@@ -96,6 +128,7 @@ def parse_file(filepath):
     root = tree.root_node
 
     functions = []
+    prompt_functions = []
     
     for node in root.children:
         if node.type == "function_definition":
@@ -105,8 +138,22 @@ def parse_file(filepath):
             calls = find_calls(body_node, code) if body_node else []
             docstring = get_docstring(body_node, code) if body_node else None
             functions.append({"name": name, "file": filepath, "calls": calls, "docstring": docstring, "start_file": node.start_point[0]+1})
-            if functions[-1][docstring] is None:
-                
+            if functions[-1]["docstring"] is None:
+                prompt_functions.append(functions[-1])
+    
+    
+    if prompt_functions:
+        generated_docstrings = generate_docstring(prompt_functions)
+
+        if isinstance(generated_docstrings, str):
+            generated_docstrings = json.loads(generated_docstrings)
+
+        function_map = {f["name"]: f for f in functions}
+
+        for name, docstring in generated_docstrings.items():
+            if name in function_map:
+                function_map[name]["docstring"] = docstring
+
     return functions
 
 def build_graph(functions):
