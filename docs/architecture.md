@@ -12,7 +12,7 @@ The architecture is divided into three main layers: **Ingestion**, **Processing*
     *   Validate the `X-Hub-Signature-256` to ensure the request is genuinely from GitHub.
     *   Extract essential metadata (repo, owner, PR number, installation ID).
     *   **Crucial Step:** Immediately acknowledge the webhook with a `200 OK` response. GitHub expects a response within 10 seconds.
-    *   Push the extracted payload to a Message Queue.
+    *   Push the extracted payload to a Message Queue.(remaining , others done)
 
 ### 2. Processing Layer (Asynchronous)
 *   **Message Queue (e.g., Redis + Celery, RabbitMQ, or AWS SQS):** Decouples webhook ingestion from the heavy LLM processing. This allows the system to scale horizontally by adding more workers if there's a spike in PR activity.
