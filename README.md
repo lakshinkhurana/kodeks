@@ -191,4 +191,11 @@ Troubleshooting
   - Confirm dependencies are installed: `python -m pip install -r requirements.txt`.
 
 Once this Phase 1 flow is stable, the next step is wiring the fetched diff into an LLM pipeline and posting structured review comments back to GitHub.
+PR Reviews and Email Notifications
+----------------------------------
 
+On `pull_request` events with an `opened` or `synchronize` action, Codin-Cool now acknowledges the webhook with `202 Accepted` and runs the review in a FastAPI background task. The task fetches the diff, asks the LLM for JSON comments, accepts comments only when their file and line correspond to an added line, and posts the result as a GitHub pull-request review.
+
+Recommendation emails are sent only after GitHub accepts that review. GitHub Apps cannot reliably retrieve an installation owner's private email address, so configure the recipient explicitly. `NOTIFICATION_EMAILS_JSON` is a JSON object keyed by either `owner/repository` or installation ID; repository keys take precedence. `NOTIFICATION_EMAIL` is a single-recipient fallback for local development.
+
+Configure SMTP with `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_USE_TLS`. The `.env.example` file contains the complete setup template. This mapping is intentionally configuration-based for the current milestone; installation onboarding and durable storage belong in the later scalability phase.
