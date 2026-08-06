@@ -17,7 +17,6 @@ logger = logging.getLogger(__name__)
 app = FastAPI()
 templates = Jinja2Templates(directory="templates")
 
-
 @app.get("/")
 async def index(request: Request):
     return templates.TemplateResponse(request=request, name="index.html")
@@ -72,3 +71,4 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
     )
     logger.info("Accepted %s event for %s PR #%s", action, full_name, pr_number)
     return {"status": "accepted"}
+    #hello
