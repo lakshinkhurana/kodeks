@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -5,166 +6,72 @@ from dataclasses import dataclass, field
 import requests
 from dotenv import load_dotenv
 
-from core.github_api import fetch_pr_diff
+from core.diff_parser import validate_review_comments
+from core.emailer import resolve_notification_email, send_review_email
+from core.github_api import create_pr_review, fetch_pr_diff
+from core.github_auth import get_installation_token
 
 load_dotenv()
-
-API_KEY = os.getenv("AI_AGENT_KEY")
-
-prompt = """
-You are a senior software engineer performing a code review.
-Analyze the provided code diff. Look for:
-- Bugs and logical errors
-- Security vulnerabilities
-- Performance issues
-- Code quality and maintainability improvements
-
-Be specific and reference line numbers where applicable. Provide actionable feedback.
-
-You must respond ONLY in valid JSON format matching this schema:
-[
-  {
-    "file": "path/to/file.py",
-    "line": 42,
-    "comment": "Your review comment here"
-  }
-]
-
-PR DIFF:
-
-"""
-
-# TO DO : diff is done , finish reviewer.py and send to llm now , edit prompt and test
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff), and comment (concise fix guidance). Return [] when there are no findings.\n\nPR DIFF:\n\n"""
 
 
 @dataclass
 class ReviewResult:
     success: bool
-    response: str | None = None
     error: str | None = None
-    retryable: bool = False
-    status_code: int | None = None
-    raw_response: str | None = None
-    comments: list[dict] = field(default_factory=list)
+    comments: list[dict[str, object]] = field(default_factory=list)
+    review_url: str | None = None
+    email_sent: bool = False
 
 
-class ReviewError(Exception):
-    """Base error for reviewer failures."""
+def _parse_comments(text: str) -> list[dict[str, object]]:
+    text = text.strip()
+    if text.startswith("```"):
+        text = "\n".join(text.splitlines()[1:-1]).strip()
+    parsed = json.loads(text)
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        raise ValueError("LLM response must be a JSON array of objects")
+    return parsed
 
 
-class DiffFetchError(ReviewError):
-    """Raised when a PR diff cannot be fetched or used."""
-
-
-class LLMResponseError(ReviewError):
-    """Raised when the LLM response shape is not usable."""
-
-
-def verifyDiff(token: str, owner: str, repo: str, pr_number: int):
-    pr_diff = fetch_pr_diff(token, owner, repo, pr_number)
-    if not pr_diff or not pr_diff.strip():
-        logger.info("No diff to evaluate for %s/%s PR #%s", owner, repo, pr_number)
-        raise DiffFetchError("No diff to be evaluated")
-
-    final_prompt = prompt + pr_diff
-    return final_prompt
-
-
-URL = os.getenv("URL")
-
-
-def _extract_review_text(result: dict) -> str:
+def _request_review(diff: str) -> ReviewResult:
+    url, api_key = os.getenv("URL"), os.getenv("AI_AGENT_KEY")
+    if not url or not api_key:
+        return ReviewResult(False, "LLM configuration is missing")
     try:
-        return result["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise LLMResponseError("LLM response did not contain review text") from exc
+        response = requests.post(f"{url}?key={api_key}", headers={"Content-Type": "application/json"}, json={"contents": [{"role": "user", "parts": [{"text": PROMPT + diff}]}]}, timeout=30)
+        response.raise_for_status()
+        text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return ReviewResult(True, comments=_parse_comments(text))
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        logger.exception("LLM review request failed: %s", exc)
+        return ReviewResult(False, "LLM review request failed")
 
 
-def sendRequest(token: str, owner: str, repo: str, pr_number: int):
+def process_pull_request_review(installation_id: int, owner: str, repo: str, pr_number: int, head_sha: str) -> ReviewResult:
     try:
-        final_prompt = verifyDiff(token, owner, repo, pr_number)
-    except DiffFetchError as e:
-        return ReviewResult(success=False, error=str(e))
-
-    if not URL or not API_KEY:
-        logger.error(
-            "LLM request cannot be sent because URL or AI_AGENT_KEY is missing"
-        )
-        return ReviewResult(success=False, error="LLM configuration is missing")
-
-    headers = {"Content-Type": "application/json"}
-
-    payload = {"contents": [{"role": "user", "parts": [{"text": final_prompt}]}]}
-
-    try:
-        response = requests.post(
-            f"{URL}?key={API_KEY}", headers=headers, json=payload, timeout=30
-        )
-    except requests.Timeout as e:
-        logger.exception(
-            "LLM request timed out for %s/%s PR #%s: %s", owner, repo, pr_number, e
-        )
-        return ReviewResult(
-            success=False, error="LLM request timed out", retryable=True
-        )
-    except requests.RequestException as e:
-        logger.exception(
-            "LLM request failed for %s/%s PR #%s: %s", owner, repo, pr_number, e
-        )
-        return ReviewResult(success=False, error="LLM request failed", retryable=True)
-
-    logger.info("Response Code: %s", response.status_code)
-    logger.info("Response text: %s", response.text)
-
-    resp_code = response.status_code
-
-    if resp_code >= 400:
-        logger.error("LLM request returned HTTP %s: %s", resp_code, response.text)
-        return ReviewResult(
-            success=False,
-            error=f"LLM request failed with HTTP {resp_code}",
-            retryable=resp_code >= 500,
-            status_code=resp_code,
-            raw_response=response.text,
-        )
-
-    try:
-        result = response.json()
-        review_text = _extract_review_text(result)
-    except ValueError as e:
-        logger.exception(
-            "LLM response was not valid JSON for %s/%s PR #%s: %s",
-            owner,
-            repo,
-            pr_number,
-            e,
-        )
-        return ReviewResult(
-            success=False,
-            error="LLM response was not valid JSON",
-            status_code=resp_code,
-            raw_response=response.text,
-        )
-    except LLMResponseError as e:
-        logger.exception(
-            "LLM response shape was invalid for %s/%s PR #%s: %s",
-            owner,
-            repo,
-            pr_number,
-            e,
-        )
-        return ReviewResult(
-            success=False,
-            error=str(e),
-            status_code=resp_code,
-            raw_response=response.text,
-        )
-
-    return ReviewResult(
-        success=True,
-        response=review_text,
-        status_code=resp_code,
-        raw_response=response.text,
-    )
+        token = get_installation_token(installation_id)
+    except Exception as exc:
+        logger.exception("Failed to get installation token: %s", exc)
+        return ReviewResult(False, "GitHub authentication failed")
+    diff = fetch_pr_diff(token, owner, repo, pr_number)
+    if not diff:
+        return ReviewResult(False, "No diff to evaluate")
+    result = _request_review(diff)
+    if not result.success:
+        return result
+    comments = validate_review_comments(result.comments, diff)
+    if not comments:
+        logger.info("No valid comments for %s/%s PR #%s", owner, repo, pr_number)
+        result.comments = []
+        return result
+    review = create_pr_review(token, owner, repo, pr_number, head_sha, comments)
+    if review is None:
+        return ReviewResult(False, "GitHub rejected the review", comments)
+    result.comments = comments
+    result.review_url = review.get("html_url") if isinstance(review, dict) else None
+    result.email_sent = send_review_email(resolve_notification_email(installation_id, f"{owner}/{repo}"), f"{owner}/{repo}", pr_number, comments, result.review_url)
+    logger.info("Completed review for %s/%s PR #%s with %s comment(s)", owner, repo, pr_number, len(comments))
+    return result
