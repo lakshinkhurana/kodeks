@@ -1,0 +1,113 @@
+import os
+import unittest
+from unittest.mock import patch
+
+from core.diff_parser import changed_lines_by_file, validate_review_comments
+from core.emailer import resolve_notification_email, send_review_email
+from core.github_api import create_pr_review
+from reviewer import ReviewResult, _parse_review_comments, sendRequest
+
+
+DIFF = """diff --git a/app.py b/app.py
+index 1111111..2222222 100644
+--- a/app.py
++++ b/app.py
+@@ -4,2 +4,4 @@ def work():
+     existing = True
++    unsafe = input()
++    return unsafe
+"""
+
+
+class DiffParserTests(unittest.TestCase):
+    def test_collects_only_added_lines(self):
+        self.assertEqual(changed_lines_by_file(DIFF), {"app.py": {5, 6}})
+
+    def test_discards_comments_outside_the_changed_lines(self):
+        comments = [
+            {"file": "app.py", "line": 5, "comment": "Validate this input."},
+            {"file": "app.py", "line": 4, "comment": "Not changed."},
+            {"file": "other.py", "line": 5, "comment": "Wrong file."},
+        ]
+        self.assertEqual(
+            validate_review_comments(comments, DIFF),
+            [{"path": "app.py", "line": 5, "side": "RIGHT", "body": "Validate this input."}],
+        )
+
+
+class ReviewerParsingTests(unittest.TestCase):
+    def test_accepts_a_json_array_inside_a_markdown_fence(self):
+        parsed = _parse_review_comments(
+            "```json\n[{\"file\": \"app.py\", \"line\": 5, \"comment\": \"Fix it.\"}]\n```"
+        )
+        self.assertEqual(parsed[0]["line"], 5)
+
+    def test_posts_and_emails_only_validated_comments(self):
+        llm_result = ReviewResult(
+            success=True,
+            comments=[
+                {"file": "app.py", "line": 5, "comment": "Validate this input."},
+                {"file": "app.py", "line": 4, "comment": "Invalid location."},
+            ],
+        )
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._request_llm_review", return_value=llm_result
+        ), patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://github.com/owner/repo/pull/1"}
+        ) as post_review, patch("reviewer.send_review_email", return_value=True) as send_email:
+            result = sendRequest("token", "owner", "repo", 1, "sha", "owner@example.com")
+
+        self.assertTrue(result.success)
+        self.assertTrue(result.email_sent)
+        self.assertEqual(result.comments[0]["line"], 5)
+        post_review.assert_called_once()
+        send_email.assert_called_once()
+
+
+class GitHubReviewTests(unittest.TestCase):
+    def test_posts_a_submitted_inline_review(self):
+        class Response:
+            status_code = 200
+            text = ""
+
+            @staticmethod
+            def json():
+                return {"html_url": "https://github.com/owner/repo/pull/1#pullrequestreview-1"}
+
+        with patch("core.github_api.httpx.post", return_value=Response()) as post:
+            result = create_pr_review(
+                "token", "owner", "repo", 1, "sha", [{"path": "app.py", "line": 5, "side": "RIGHT", "body": "Fix it."}]
+            )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(post.call_args.kwargs["json"]["event"], "COMMENT")
+        self.assertEqual(post.call_args.kwargs["json"]["comments"][0]["line"], 5)
+
+
+class EmailTests(unittest.TestCase):
+    def test_repository_mapping_has_precedence(self):
+        with patch.dict(
+            os.environ,
+            {"NOTIFICATION_EMAILS_JSON": '{"owner/repo":"repo@example.com","7":"installation@example.com"}'},
+            clear=True,
+        ):
+            self.assertEqual(resolve_notification_email(7, "owner/repo"), "repo@example.com")
+
+    def test_delivers_email_through_smtp(self):
+        with patch.dict(
+            os.environ,
+            {"SMTP_HOST": "smtp.example.com", "SMTP_FROM": "reviews@example.com"},
+            clear=True,
+        ), patch("core.emailer.smtplib.SMTP") as smtp:
+            self.assertTrue(
+                send_review_email(
+                    "owner@example.com", "owner/repo", 1,
+                    [{"path": "app.py", "line": 5, "body": "Fix it."}],
+                    "https://github.com/owner/repo/pull/1",
+                )
+            )
+        smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
