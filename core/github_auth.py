@@ -18,9 +18,14 @@ def _private_key() -> str:
     key_path = os.getenv("PRIVATE_KEY_PATH")
     if not key_path:
         raise ValueError("Set PRIVATE_KEY or PRIVATE_KEY_PATH")
+
     path = Path(key_path)
+    if not path.is_absolute():
+        # Resolve relative to the project root (where this file is under core/)
+        path = Path(__file__).parent.parent / path
+
     if not path.is_file():
-        raise ValueError(f"PRIVATE_KEY_PATH does not exist or is not a file: {path}")
+        raise ValueError(f"PRIVATE_KEY_PATH does not exist or is not a file: {path.absolute()}")
     return path.read_text(encoding="utf-8")
 
 
