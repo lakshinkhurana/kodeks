@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+*.pem
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+model-context/
+docker.env

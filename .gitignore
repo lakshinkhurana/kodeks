@@ -21,3 +21,8 @@ model-context/*
 #docs
 docs/note.md
 docs/improvements.md
+
+#tests
+tests/
+*.json
+docker.env
