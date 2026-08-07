@@ -37,7 +37,7 @@ An email is sent only after GitHub accepts the review. The email contains the sa
 
 ## Required Configuration
 
-Start with `.env.example` and create a local `.env` file. Do not commit this file or any private key.
+Start with `.env.example`. For local development, create a local `.env`; for Docker, create `docker.env`. Do not commit either file or any private key. Docker images exclude `.env` files and PEM files so secrets are not included in a built image.
 
 ### GitHub App
 
@@ -47,9 +47,13 @@ PRIVATE_KEY_PATH=path/to/your-app.private-key.pem
 GITHUB_WEBHOOK_SECRET=the_same_secret_configured_in_github
 ```
 
-`PRIVATE_KEY_PATH` may be absolute or relative to the project root. An inline `PRIVATE_KEY` is also supported, but a PEM file path is preferred.
+`PRIVATE_KEY_PATH` may be absolute or relative to the project root. For Docker, mount the key as a read-only secret and use its container path, for example:
 
-The existing local setup may contain a raw multi-line `PRIVATE_KEY`. The code supports that legacy format, although `python-dotenv` can log a parse warning for it. Migrate to `PRIVATE_KEY_PATH` to remove the warning.
+```dotenv
+PRIVATE_KEY_PATH=/run/secrets/codin-cool.pem
+```
+
+An inline `PRIVATE_KEY` is supported for legacy local setups, but a PEM file path is preferred. Do not put a raw PEM key in `.env` or `docker.env`; multi-line keys can also produce `python-dotenv` parse warnings.
 
 ### LLM
 
@@ -58,7 +62,7 @@ URL=https://your-llm-provider.example/v1/models/model:generateContent
 AI_AGENT_KEY=your_llm_api_key
 ```
 
-The current request format is compatible with the configured endpoint pattern already used by `reviewer.py`: a POST body containing `contents`, with the API key appended as `?key=...`. The model must return a JSON array of review comments. It may return `[]` when it has no actionable findings.
+The current request format is compatible with the endpoint pattern used by `reviewer.py`: a POST body containing `contents`, with the API key appended as `?key=...`. The model must return a JSON array of review comments, or `[]` when it has no actionable findings.
 
 ### Email Recipient
 
@@ -103,7 +107,9 @@ Create or update the GitHub App with these permissions:
 - Contents: Read
 - Metadata: Read
 
-Subscribe the app to the **Pull request** webhook event and install it on the repository used for testing.
+Subscribe the app to the **Pull request** webhook event, enable the App webhook, and install the app on the repository used for testing. Set the webhook URL to your public HTTPS endpoint, for example `https://your-tunnel-host/webhook`, and set the same webhook secret in the GitHub App settings and `GITHUB_WEBHOOK_SECRET`.
+
+## Local Test
 
 For local testing, expose the FastAPI service through a tunnel such as ngrok:
 
@@ -111,32 +117,44 @@ For local testing, expose the FastAPI service through a tunnel such as ngrok:
 ngrok http 8000
 ```
 
-Set the GitHub App webhook URL to:
+Start the API from the project root:
 
-```text
-https://your-tunnel-host/webhook
+```powershell
+python -m uvicorn main:app --port 8000
 ```
 
-Set the same webhook secret in both the GitHub App settings and `GITHUB_WEBHOOK_SECRET`.
+The local service is available at `http://127.0.0.1:8000/` when started on port 8000.
+
+## Docker Test
+
+Rebuild a fresh image after source changes, then mount the private key rather than placing it in `docker.env`:
+
+```powershell
+cd C:\Lakshin\projects\codin-cool
+docker rm -f codin-cool-local
+docker build --no-cache -t codin-cool:pr-pipeline .
+docker run --rm --name codin-cool-local -p 8000:8000 --env-file docker.env -v "${PWD}\codin-cool.pem:/run/secrets/codin-cool.pem:ro" codin-cool:pr-pipeline
+```
+
+Run ngrok separately:
+
+```powershell
+ngrok http 8000
+```
+
+Do not test with a stale `codin-cool` image. The current pipeline accepts the webhook in `main.py` and obtains the installation token inside `reviewer.py`.
 
 ## Manual PR Test
 
-1. Install dependencies and configure `.env` using the values above.
-2. Start the API from the project root:
-
-   ```powershell
-   python -m uvicorn main:app --port 8000
-   ```
-
-3. Start the HTTPS tunnel and update the GitHub App webhook URL if needed.
-4. Confirm the GitHub App is installed on the target repository.
+1. Configure `.env` for a local run or `docker.env` for Docker, using the values above.
+2. Start the API or a freshly built Docker container and start the HTTPS tunnel.
+3. Set the GitHub App webhook URL to the tunnel URL ending in `/webhook`.
+4. Confirm the GitHub App is installed on the target repository and Recent Deliveries shows successful webhook POSTs.
 5. Create a feature branch, make a small code change, push it, and open a pull request.
-6. Confirm the API logs show an accepted `opened` event and a completed review task.
+6. Confirm the application logs show an accepted `opened` event and a completed review task.
 7. Inspect the pull request for inline comments from the GitHub App.
 8. Confirm the configured recipient receives the recommendation email.
 9. Push another commit to the same PR to test the `synchronize` event.
-
-The local service is currently available at `http://127.0.0.1:8000/` when started on port 8000.
 
 ## Expected Behavior
 
@@ -148,7 +166,7 @@ A successful review produces these effects:
 - GitHub receives one submitted inline review containing those valid comments.
 - SMTP sends one email containing those same comments.
 
-No GitHub review or email is produced when the model returns no comments, returns malformed JSON, or proposes only lines that are not added in the PR. An email is also not sent if GitHub rejects the review.
+No GitHub review or email is produced when the model returns no comments, returns malformed JSON, or proposes only lines that are not added in the PR. An email is also not sent if GitHub rejects the review. Closing, merging, and reopening a PR do not trigger the current review pipeline.
 
 ## Troubleshooting
 

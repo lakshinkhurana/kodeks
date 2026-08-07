@@ -18,37 +18,31 @@ logger = logging.getLogger(__name__)
 API_KEY = os.getenv("AI_AGENT_KEY")
 URL = os.getenv("URL")
 
-PROMPT = """
-You are a senior software engineer performing a code review.
-Analyze the provided pull-request diff for bugs, security vulnerabilities, performance issues,
-and maintainability problems. Only report high-confidence, actionable findings.
 
-Return only a valid JSON array. Each element must have exactly these fields:
-{
-  "file": "repository/relative/path.py",
-  "line": 42,
-  "comment": "Concise explanation and suggested fix."
-}
-
-The file and line must identify an added line in the supplied diff. Return [] when there are
-no actionable findings. Do not use Markdown fences or any text outside the JSON array.
-
-PR DIFF:
-
-"""
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff), and comment (concise fix guidance). Return [] when there are no findings.\n\nPR DIFF:\n\n"""
 
 
 @dataclass
 class ReviewResult:
     success: bool
-    response: str | None = None
     error: str | None = None
+    response: str | None = None
     retryable: bool = False
     status_code: int | None = None
     raw_response: str | None = None
     comments: list[dict[str, object]] = field(default_factory=list)
     review_url: str | None = None
     email_sent: bool = False
+
+
+def _parse_comments(text: str) -> list[dict[str, object]]:
+    text = text.strip()
+    if text.startswith("```"):
+        text = "\n".join(text.splitlines()[1:-1]).strip()
+    parsed = json.loads(text)
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        raise ValueError("LLM response must be a JSON array of objects")
+    return parsed
 
 
 class ReviewError(Exception):

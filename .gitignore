@@ -25,3 +25,4 @@ docs/improvements.md
 #tests
 tests/
 *.json
+docker.env
