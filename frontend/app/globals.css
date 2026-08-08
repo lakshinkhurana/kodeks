@@ -3,6 +3,29 @@
 :root {
   --background: #FAFAFC;
   --foreground: #1D1D1F;
+  --text-secondary: #86868B;
+  --accent: #0071E3;
+  --accent-hover: #0077ED;
+  --glass-bg: rgba(255,255,255,0.4);
+  --glass-border: rgba(255,255,255,0.5);
+  --glass-shadow: rgba(0,0,0,0.08);
+  --icon-bg: rgba(0,113,227,0.08);
+  --icon-border: rgba(0,113,227,0.12);
+  --dot-color: rgba(0,0,0,0.12);
+}
+
+[data-theme="dark"] {
+  --background: #000000;
+  --foreground: #F5F5F7;
+  --text-secondary: #A1A1A6;
+  --accent: #2997FF;
+  --accent-hover: #40A9FF;
+  --glass-bg: rgba(255,255,255,0.06);
+  --glass-border: rgba(255,255,255,0.1);
+  --glass-shadow: rgba(0,0,0,0.3);
+  --icon-bg: rgba(41,151,255,0.12);
+  --icon-border: rgba(41,151,255,0.18);
+  --dot-color: rgba(255,255,255,0.1);
 }
 
 @theme inline {
