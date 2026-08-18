@@ -73,20 +73,22 @@ body {
   width: 100%;
 }
 
-.ambient-background,
-.particle-scene,
-.particle-atmosphere,
-.frosted-glass-reveal,
-.film-grain {
+.ambient-background {
   position: fixed;
   inset: 0;
-}
-
-.ambient-background {
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
   background: #080808;
+}
+
+.particle-scene {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+  z-index: 0;
 }
 
 .particle-scene {
