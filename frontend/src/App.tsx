@@ -7,20 +7,24 @@ import ReviewExample from "../app/components/ReviewExample";
 import Features from "../app/components/Features";
 import CTASection from "../app/components/CTASection";
 import Footer from "../app/components/Footer";
+import AnimatedParticleBackground from "./components/AnimatedParticleBackground";
 
 function App() {
   return (
-    <main className="min-h-screen bg-[var(--bg-primary)]">
-      <Navbar />
-      <Hero />
-      <Problem />
-      <HowItWorks />
-      <Architecture />
-      <ReviewExample />
-      <Features />
-      <CTASection />
-      <Footer />
-    </main>
+    <>
+      <AnimatedParticleBackground />
+      <main className="relative z-10 min-h-screen">
+        <Navbar />
+        <Hero />
+        <Problem />
+        <HowItWorks />
+        <Architecture />
+        <ReviewExample />
+        <Features />
+        <CTASection />
+        <Footer />
+      </main>
+    </>
   );
 }
 

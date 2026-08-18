@@ -23,7 +23,7 @@ export default function Hero() {
             className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight leading-[1.1] mb-6"
           >
             AI code review that{" "}
-            <span className="text-[var(--text-secondary)]">understands</span>{" "}
+            <span className="editorial-italic text-[var(--text-secondary)]">understands</span>{" "}
             your codebase.
           </motion.h1>
 
@@ -70,7 +70,7 @@ export default function Hero() {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6, delay: 0.3 }}
-          className="flex-1 flex justify-center lg:justify-end"
+          className="hero-product-preview flex-1 flex justify-center lg:justify-end"
         >
           <ProductPreview />
         </motion.div>

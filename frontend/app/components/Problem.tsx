@@ -66,7 +66,7 @@ export default function Problem() {
               <span className="text-[var(--text-tertiary)]">// All callers already pass context</span>
               {"\n"}
               {"\n"}
-              <span className="text-[var(--code-green)]">+ func processUser(id string, ctx context.Context) {</span>
+              <span className="text-[var(--code-green)]">+ func processUser(id string, ctx context.Context) </span>
             </div>
             <p className="mt-4 text-sm text-[var(--text-primary)]">
               Understands the full call graph. Knows upstream callers, existing patterns, and whether the change fits the codebase.
