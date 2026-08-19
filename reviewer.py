@@ -5,9 +5,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 try:
-    import requests
+    import httpx
 except ImportError:
-    requests = None
+    class _HttpxStub:
+        class HTTPError(Exception): pass
+        class TimeoutException(Exception): pass
+        @staticmethod
+        def post(*args, **kwargs): pass
+    httpx = _HttpxStub()
 
 try:
     from dotenv import load_dotenv
@@ -101,16 +106,16 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
 
     payload = {"contents": [{"role": "user", "parts": [{"text": full_prompt}]}]}
     try:
-        response = requests.post(
+        response = httpx.post(
             f"{URL}?key={API_KEY}",
             headers={"Content-Type": "application/json"},
             json=payload,
             timeout=30,
         )
-    except requests.Timeout:
+    except httpx.TimeoutException:
         logger.exception("LLM request timed out")
         return ReviewResult(success=False, error="LLM request timed out", retryable=True)
-    except requests.RequestException:
+    except httpx.HTTPError:
         logger.exception("LLM request failed")
         return ReviewResult(success=False, error="LLM request failed", retryable=True)
 
@@ -185,12 +190,7 @@ def sendRequest(
     if not result.success:
         return result
 
-    # Deterministic verification of candidate comments
-    try:
-        from arch.sot import verify_review_comments
-        valid_comments = verify_review_comments(result.comments, diff)
-    except Exception:
-        valid_comments = validate_review_comments(result.comments, diff)
+    valid_comments = validate_review_comments(result.comments, diff)
 
     if not valid_comments:
         logger.info("No valid inline review comments for %s/%s PR #%s", owner, repo, pr_number)

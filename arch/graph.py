@@ -5,9 +5,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    import requests
+    import httpx
 except ImportError:
-    requests = None
+    class _HttpxStub:
+        class HTTPError(Exception): pass
+        @staticmethod
+        def post(*args, **kwargs): pass
+    httpx = _HttpxStub()
 
 try:
     from dotenv import load_dotenv
@@ -228,7 +232,7 @@ def generate_docstrings(
     max_attempts: int = 3
 ) -> dict[str, str]:
     """Request id-keyed docstrings; retry HTTP 429 and 5xx responses."""
-    post_fn = post or (requests.post if requests else None)
+    post_fn = post or httpx.post
     if not functions or not URL or not API_KEY or not post_fn:
         if functions:
             logger.warning("LLM configuration missing; leaving docstrings empty")

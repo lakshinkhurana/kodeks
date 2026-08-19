@@ -7,19 +7,19 @@ from pathlib import Path
 try:
     import httpx
 except ImportError:
-    class _MockHttpx:
+    class _HttpxStub:
         class HTTPError(Exception): pass
         @staticmethod
         def post(*args, **kwargs): pass
-    httpx = _MockHttpx()
+    httpx = _HttpxStub()
 
 try:
     import jwt
 except ImportError:
-    class _MockJwt:
+    class _JwtStub:
         @staticmethod
         def encode(*args, **kwargs): return "mock.jwt.token"
-    jwt = _MockJwt()
+    jwt = _JwtStub()
 
 _token_cache: dict[int, tuple[str, float]] = {}
 
@@ -71,5 +71,3 @@ def get_installation_token(installation_id: int) -> str:
         raise RuntimeError("GitHub did not return an access token")
     _token_cache[installation_id] = (token, time.time() + 3600)
     return token
-
-# hello

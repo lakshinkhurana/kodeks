@@ -6,7 +6,7 @@ import os
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Request
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import FileResponse
 
 from reviewer import process_pull_request_review
 
@@ -15,11 +15,10 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
-templates = Jinja2Templates(directory="templates")
 
 @app.get("/")
-async def index(request: Request):
-    return templates.TemplateResponse(request=request, name="index.html")
+async def index():
+    return FileResponse("templates/index.html")
 
 
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:
@@ -71,4 +70,3 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
     )
     logger.info("Accepted %s event for %s PR #%s", action, full_name, pr_number)
     return {"status": "accepted"}
-    #hello

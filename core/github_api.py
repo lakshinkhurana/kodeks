@@ -5,13 +5,13 @@ import logging
 try:
     import httpx
 except ImportError:
-    class _MockHttpx:
+    class _HttpxStub:
         class HTTPError(Exception): pass
         @staticmethod
         def get(*args, **kwargs): pass
         @staticmethod
         def post(*args, **kwargs): pass
-    httpx = _MockHttpx()
+    httpx = _HttpxStub()
 
 logger = logging.getLogger(__name__)
 GITHUB_API_BASE = "https://api.github.com"
