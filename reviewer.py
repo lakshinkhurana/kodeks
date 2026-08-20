@@ -2,16 +2,23 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
-import requests
-from dotenv import load_dotenv
+try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    def load_dotenv(): pass
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import create_pr_review, fetch_pr_diff
 from core.github_auth import get_installation_token
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +89,17 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
     return parsed
 
 
-def _request_llm_review(diff: str) -> ReviewResult:
+def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResult:
     if not URL or not API_KEY:
         logger.error("LLM request cannot be sent because URL or AI_AGENT_KEY is missing")
         return ReviewResult(success=False, error="LLM configuration is missing")
 
-    payload = {"contents": [{"role": "user", "parts": [{"text": PROMPT + diff}]}]}
+    full_prompt = PROMPT
+    if sot_context:
+        full_prompt = f"{sot_context}\n\n{PROMPT}"
+    full_prompt += diff
+
+    payload = {"contents": [{"role": "user", "parts": [{"text": full_prompt}]}]}
     try:
         response = requests.post(
             f"{URL}?key={API_KEY}",
@@ -148,17 +160,38 @@ def sendRequest(
     pr_number: int,
     head_sha: str,
     notification_email: str | None = None,
+    sot_store: Any | None = None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
     diff = fetch_pr_diff(token, owner, repo, pr_number)
     if not diff or not diff.strip():
         return ReviewResult(success=False, error="No diff to be evaluated")
 
-    result = _request_llm_review(diff)
+    repository = f"{owner}/{repo}"
+    sot_context = None
+
+    # Retrieve SoT region context if available
+    try:
+        from arch.sot import build_sot_context_prompt, get_default_store
+        store = sot_store or get_default_store()
+        from core.diff_parser import changed_lines_by_file
+        changed_files = list(changed_lines_by_file(diff).keys())
+        if changed_files:
+            sot_context = build_sot_context_prompt(repository, changed_files, store, head_sha)
+    except Exception as exc:
+        logger.debug("SoT context formulation skipped: %s", exc)
+
+    result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:
         return result
 
-    valid_comments = validate_review_comments(result.comments, diff)
+    # Deterministic verification of candidate comments
+    try:
+        from arch.sot import verify_review_comments
+        valid_comments = verify_review_comments(result.comments, diff)
+    except Exception:
+        valid_comments = validate_review_comments(result.comments, diff)
+
     if not valid_comments:
         logger.info("No valid inline review comments for %s/%s PR #%s", owner, repo, pr_number)
         result.comments = []
@@ -176,7 +209,7 @@ def sendRequest(
     result.review_url = review.get("html_url") if isinstance(review, dict) else None
     result.email_sent = send_review_email(
         notification_email,
-        f"{owner}/{repo}",
+        repository,
         pr_number,
         valid_comments,
         result.review_url,

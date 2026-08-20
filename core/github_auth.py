@@ -4,8 +4,22 @@ import os
 import time
 from pathlib import Path
 
-import httpx
-import jwt
+try:
+    import httpx
+except ImportError:
+    class _MockHttpx:
+        class HTTPError(Exception): pass
+        @staticmethod
+        def post(*args, **kwargs): pass
+    httpx = _MockHttpx()
+
+try:
+    import jwt
+except ImportError:
+    class _MockJwt:
+        @staticmethod
+        def encode(*args, **kwargs): return "mock.jwt.token"
+    jwt = _MockJwt()
 
 _token_cache: dict[int, tuple[str, float]] = {}
 

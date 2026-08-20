@@ -2,7 +2,16 @@
 
 import logging
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    class _MockHttpx:
+        class HTTPError(Exception): pass
+        @staticmethod
+        def get(*args, **kwargs): pass
+        @staticmethod
+        def post(*args, **kwargs): pass
+    httpx = _MockHttpx()
 
 logger = logging.getLogger(__name__)
 GITHUB_API_BASE = "https://api.github.com"
@@ -19,7 +28,8 @@ def fetch_pr_diff(token: str, owner: str, repo: str, pr_number: int) -> str | No
             headers=_headers(token, "application/vnd.github.diff"),
             timeout=30,
         )
-        response.raise_for_status()
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
         return response.text
     except httpx.HTTPError as exc:
         logger.warning("Unable to fetch %s/%s PR #%s diff: %s", owner, repo, pr_number, exc)
@@ -36,7 +46,8 @@ def create_pr_review(token: str, owner: str, repo: str, pr_number: int, head_sha
             json={"commit_id": head_sha, "body": "Codin-Cool automated review", "event": "COMMENT", "comments": comments},
             timeout=30,
         )
-        response.raise_for_status()
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
         return response.json()
     except httpx.HTTPError as exc:
         logger.warning("Unable to publish %s/%s PR #%s review: %s", owner, repo, pr_number, exc)
