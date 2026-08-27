@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Install dependencies:** `python -m pip install -r requirements.txt`
   - *Note: `pyproject.toml` is present, but `requirements.txt` is the preferred straightforward install path according to the README.*
 - **Run the local dev server:** `python -m uvicorn main:app --reload --port 8000`
-- **Run ngrok (for GitHub webhooks):** `ngrok http 8000`
+- **Run ngrok (for GitHub webhooks):** `ngrok http 8000 --url https://peridial-inconstantly-debbi.ngrok-free.dev`
 - **Run tests:** `python -m pytest tests/`
 
 ## Architecture and Structure

@@ -79,7 +79,7 @@ Expose the Webhook with ngrok
 In a separate terminal, start ngrok to tunnel your local server:
 
 ```bash
-ngrok http 8000
+ngrok http 8000 --url https://peridial-inconstantly-debbi.ngrok-free.dev
 ```
 
 Copy the HTTPS URL that ngrok prints, for example:

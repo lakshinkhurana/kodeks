@@ -114,7 +114,7 @@ Subscribe the app to the **Pull request** webhook event, enable the App webhook,
 For local testing, expose the FastAPI service through a tunnel such as ngrok:
 
 ```powershell
-ngrok http 8000
+ngrok http 8000 --url https://peridial-inconstantly-debbi.ngrok-free.dev
 ```
 
 Start the API from the project root:
@@ -139,7 +139,7 @@ docker run --rm --name codin-cool-local -p 8000:8000 --env-file docker.env -v "$
 Run ngrok separately:
 
 ```powershell
-ngrok http 8000
+ngrok http 8000 --url https://peridial-inconstantly-debbi.ngrok-free.dev
 ```
 
 Do not test with a stale `codin-cool` image. The current pipeline accepts the webhook in `main.py` and obtains the installation token inside `reviewer.py`.
