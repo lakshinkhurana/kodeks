@@ -55,3 +55,14 @@ class DependencyRegion:
     member_symbols: list[str] = field(default_factory=list)
     upstream_callers: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+
+@dataclass
+class KnowledgeHypothesis:
+    id: str
+    repository: str
+    category: str
+    statement: str
+    evidence_files: list[str] = field(default_factory=list)
+    provenance: Provenance = field(default_factory=lambda: Provenance(source="model", verified=False))
+

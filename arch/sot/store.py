@@ -7,19 +7,20 @@ import logging
 import os
 from pathlib import Path
 
-from arch.sot.models import DependencyEdge, DependencyRegion, Provenance, SymbolFact
+from arch.sot.models import DependencyEdge, DependencyRegion, KnowledgeHypothesis, Provenance, SymbolFact
 
 logger = logging.getLogger(__name__)
 
 
 class SourceOfTruthStore:
-    """Document store for repository AST facts and dependency regions."""
+    """Document store for repository AST facts, dependency regions, and candidate hypotheses."""
 
     def __init__(self, storage_path: str | Path | None = None):
         self.storage_path = Path(storage_path) if storage_path else None
         self._symbols: dict[str, dict[str, SymbolFact]] = {}
         self._edges: dict[str, list[DependencyEdge]] = {}
         self._regions: dict[str, dict[str, DependencyRegion]] = {}
+        self._hypotheses: dict[str, dict[str, KnowledgeHypothesis]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -39,6 +40,12 @@ class SourceOfTruthStore:
             reg_fields = {f.name for f in fields(DependencyRegion)}
             for repo, regs in raw.get("regions", {}).items():
                 self._regions[repo] = {k: DependencyRegion(**{k2: v2 for k2, v2 in v.items() if k2 in reg_fields}) for k, v in regs.items()}
+            hyp_fields = {f.name for f in fields(KnowledgeHypothesis)}
+            for repo, hyps in raw.get("hypotheses", {}).items():
+                self._hypotheses[repo] = {
+                    k: KnowledgeHypothesis(**{k2: v2 for k2, v2 in {**v, "provenance": Provenance(**v["provenance"]) if isinstance(v.get("provenance"), dict) else Provenance(source="model", verified=False)}.items() if k2 in hyp_fields})
+                    for k, v in hyps.items()
+                }
         except Exception as exc:
             logger.warning("Failed to load SoT: %s", exc)
 
@@ -51,6 +58,7 @@ class SourceOfTruthStore:
                 "symbols": {r: {k: asdict(v) for k, v in syms.items()} for r, syms in self._symbols.items()},
                 "edges": {r: [asdict(e) for e in edges] for r, edges in self._edges.items()},
                 "regions": {r: {k: asdict(v) for k, v in regs.items()} for r, regs in self._regions.items()},
+                "hypotheses": {r: {k: asdict(v) for k, v in hyps.items()} for r, hyps in self._hypotheses.items()},
             }
             self.storage_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception as exc:
@@ -94,6 +102,14 @@ class SourceOfTruthStore:
         regions = self.get_regions(repository, version_sha)
         changed_symbols = {s.id for s in self.get_symbols(repository, changed_files)}
         return [r for r in regions if any(s in changed_symbols for s in r.member_symbols) or any(any(m in f.replace("/", ".") for m in r.root_modules) for f in changed_files)]
+
+    def save_hypothesis(self, hypothesis: KnowledgeHypothesis) -> None:
+        self._hypotheses.setdefault(hypothesis.repository, {})[hypothesis.id] = hypothesis
+        self._persist()
+
+    def get_hypotheses(self, repository: str, verified_only: bool = False) -> list[KnowledgeHypothesis]:
+        hyps = list(self._hypotheses.get(repository, {}).values())
+        return [h for h in hyps if h.provenance.verified] if verified_only else hyps
 
 
 def get_default_store() -> SourceOfTruthStore:
