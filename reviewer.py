@@ -3,7 +3,8 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
-
+from dotenv import load_dotenv
+load_dotenv()
 try:
     import httpx
 except ImportError:
@@ -13,12 +14,6 @@ except ImportError:
         @staticmethod
         def post(*args, **kwargs): pass
     httpx = _HttpxStub()
-
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    def load_dotenv(): pass
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
