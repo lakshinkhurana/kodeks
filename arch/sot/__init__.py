@@ -8,12 +8,13 @@ from arch.sot.models import (
     Provenance,
     SymbolFact,
 )
-from arch.sot.store import SourceOfTruthStore, get_default_store
+from arch.sot.store import SourceOfTruthStore, get_default_store, get_repo_storage_path
 from arch.sot.verifier import build_sot_context_prompt, record_candidate_hypothesis
 
 __all__ = [
     "SourceOfTruthStore",
     "get_default_store",
+    "get_repo_storage_path",
     "SymbolFact",
     "DependencyEdge",
     "DependencyRegion",

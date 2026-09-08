@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 import httpx
 from dotenv import load_dotenv
@@ -128,6 +129,93 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
     )
 
 
+def _resolve_local_repo_path(repo_name: str) -> Path | None:
+    raw_root = os.getenv("REPOS_ROOT_DIR")
+    candidates = []
+    if raw_root and raw_root.strip():
+        candidates.append(Path(raw_root.strip()) / repo_name)
+    candidates.extend([
+        Path.cwd().parent / repo_name,
+        Path.cwd().parent / repo_name.replace("-", "_"),
+        Path.cwd() if Path.cwd().name == repo_name else None,
+    ])
+    for c in candidates:
+        if c and c.is_dir() and (c / ".git").is_dir():
+            return c
+    return None
+
+
+def _get_git_head_sha(repo_dir: Path) -> str | None:
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception as exc:
+        logger.debug("Failed to read HEAD from %s: %s", repo_dir, exc)
+    return None
+
+
+def _get_sot_context(
+    repository: str,
+    changed_files: list[str],
+    pr_head_sha: str,
+    sot_store: Any | None = None,
+) -> str | None:
+    """Safely enrich review with SOT context; fails open on any error."""
+    try:
+        from arch.sot import build_sot_context_prompt, get_default_store, index_repository
+        store = sot_store or get_default_store(repository)
+
+        stored_sha = store.get_commit_sha(repository)
+        has_symbols = bool(store.get_symbols(repository))
+
+        if has_symbols and stored_sha and stored_sha == pr_head_sha:
+            context = build_sot_context_prompt(repository, changed_files, store, pr_head_sha)
+            if context:
+                logger.info(
+                    "SOT enriched review for %s @ %s (context_len=%d)",
+                    repository, pr_head_sha[:7], len(context)
+                )
+            return context or None
+
+        # SOT missing or stale; look for a local repository clone
+        owner, repo_name = repository.split("/", 1) if "/" in repository else ("", repository)
+        local_repo_dir = _resolve_local_repo_path(repo_name)
+        if not local_repo_dir:
+            logger.info("SOT unavailable for %s (no SOT file and no local checkout found)", repository)
+            return None
+
+        local_sha = _get_git_head_sha(local_repo_dir)
+        if local_sha != pr_head_sha:
+            logger.info(
+                "SOT unavailable for %s: local checkout at %s, PR head is %s",
+                repository, (local_sha[:7] if local_sha else "unknown"), pr_head_sha[:7]
+            )
+            return None
+
+        # Local checkout matches PR head; index it and persist SOT
+        logger.info("Indexing SOT for %s at %s from %s", repository, pr_head_sha[:7], local_repo_dir)
+        index_repository(local_repo_dir, repository, commit_sha=pr_head_sha, store=store)
+        context = build_sot_context_prompt(repository, changed_files, store, pr_head_sha)
+        if context:
+            logger.info(
+                "SOT indexed and enriched review for %s @ %s (context_len=%d)",
+                repository, pr_head_sha[:7], len(context)
+            )
+        return context or None
+
+    except Exception as exc:
+        logger.warning("SOT enrichment failed gracefully: %s", exc)
+        return None
+
+
 def sendRequest(
     token: str,
     owner: str,
@@ -145,16 +233,10 @@ def sendRequest(
     repository = f"{owner}/{repo}"
     sot_context = None
 
-    # Retrieve SoT region context if available
-    try:
-        from arch.sot import build_sot_context_prompt, get_default_store
-        store = sot_store or get_default_store()
-        from core.diff_parser import changed_lines_by_file
-        changed_files = list(changed_lines_by_file(diff).keys())
-        if changed_files:
-            sot_context = build_sot_context_prompt(repository, changed_files, store, head_sha)
-    except Exception as exc:
-        logger.debug("SoT context formulation skipped: %s", exc)
+    from core.diff_parser import changed_lines_by_file
+    changed_files = list(changed_lines_by_file(diff).keys())
+    if changed_files:
+        sot_context = _get_sot_context(repository, changed_files, head_sha, sot_store)
 
     result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:

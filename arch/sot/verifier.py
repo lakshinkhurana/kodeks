@@ -9,17 +9,22 @@ def build_sot_context_prompt(
     changed_files: list[str],
     store: SourceOfTruthStore,
     commit_sha: str = "HEAD",
+    max_regions: int = 5,
+    max_callers_per_region: int = 15,
 ) -> str:
-    """Builds architectural context prompt from impacted SoT regions."""
+    """Builds bounded architectural context prompt from impacted SoT regions."""
     regions = store.get_impacted_regions(repository, changed_files, commit_sha)
     if not regions:
         return ""
 
+    sorted_regions = sorted(regions, key=lambda r: r.region_name)[:max_regions]
     lines = ["=== REPOSITORY ARCHITECTURAL CONTEXT ==="]
-    for r in regions:
-        lines.append(f"- Region: {r.region_name} (Modules: {', '.join(r.root_modules)})")
+    for r in sorted_regions:
+        modules = sorted(r.root_modules)[:10]
+        lines.append(f"- Region: {r.region_name} (Modules: {', '.join(modules)})")
         if r.upstream_callers:
-            lines.append(f"  Upstream Callers: {', '.join(r.upstream_callers)}")
+            callers = sorted(r.upstream_callers)[:max_callers_per_region]
+            lines.append(f"  Upstream Callers: {', '.join(callers)}")
     lines.append("=========================================\n")
     return "\n".join(lines)
 

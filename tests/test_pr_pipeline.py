@@ -63,6 +63,18 @@ class ReviewerParsingTests(unittest.TestCase):
         post_review.assert_called_once()
         send_email.assert_called_once()
 
+    def test_send_request_enriches_llm_with_sot_context(self):
+        llm_result = ReviewResult(success=True, comments=[])
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value="=== ARCH CONTEXT ==="
+        ) as mock_sot, patch(
+            "reviewer._request_llm_review", return_value=llm_result
+        ) as mock_llm:
+            sendRequest("token", "owner", "repo", 1, "sha123")
+
+        mock_sot.assert_called_once_with("owner/repo", ["app.py"], "sha123", None)
+        mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
+
 
 class GitHubReviewTests(unittest.TestCase):
     def test_posts_a_submitted_inline_review(self):

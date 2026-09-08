@@ -17,9 +17,27 @@ from arch.sot.models import (
     Provenance,
     SymbolFact,
 )
-from arch.sot.store import SourceOfTruthStore
+from arch.sot.store import SourceOfTruthStore, get_default_store
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_commit_sha(root: Path, commit_sha: str) -> str:
+    if commit_sha == "HEAD":
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            pass
+    return commit_sha
 
 
 def index_repository(
@@ -30,7 +48,9 @@ def index_repository(
 ) -> dict[str, Any]:
     """Indexes AST facts, call edges, and dependency regions into the Source of Truth."""
     root = Path(root_dir).resolve()
-    target_store = store or SourceOfTruthStore()
+    target_store = store or get_default_store(repository)
+    commit_sha = _resolve_commit_sha(root, commit_sha)
+    target_store.set_commit_sha(repository, commit_sha)
     files = get_python_files(root)
 
     raw_functions: list[dict[str, Any]] = []
@@ -119,4 +139,5 @@ def index_repository(
         "edges_count": len(edges),
         "regions_count": len(regions),
         "commit_sha": commit_sha,
+        "storage_path": str(target_store.storage_path) if target_store.storage_path else None,
     }
