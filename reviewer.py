@@ -3,17 +3,10 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
+import httpx
 from dotenv import load_dotenv
+
 load_dotenv()
-try:
-    import httpx
-except ImportError:
-    class _HttpxStub:
-        class HTTPError(Exception): pass
-        class TimeoutException(Exception): pass
-        @staticmethod
-        def post(*args, **kwargs): pass
-    httpx = _HttpxStub()
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
@@ -42,25 +35,7 @@ class ReviewResult:
     email_sent: bool = False
 
 
-def _parse_comments(text: str) -> list[dict[str, object]]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = "\n".join(text.splitlines()[1:-1]).strip()
-    parsed = json.loads(text)
-    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
-        raise ValueError("LLM response must be a JSON array of objects")
-    return parsed
-
-
-class ReviewError(Exception):
-    """Base error for reviewer failures."""
-
-
-class DiffFetchError(ReviewError):
-    """Raised when a PR diff cannot be fetched or used."""
-
-
-class LLMResponseError(ReviewError):
+class LLMResponseError(ValueError):
     """Raised when the LLM response is not a usable review comment array."""
 
 

@@ -4,20 +4,10 @@ import argparse, ast, hashlib, json, logging, os, time
 from pathlib import Path
 from typing import Any, Callable
 
-try:
-    import httpx
-except ImportError:
-    class _HttpxStub:
-        class HTTPError(Exception): pass
-        @staticmethod
-        def post(*args, **kwargs): pass
-    httpx = _HttpxStub()
+import httpx
+from dotenv import load_dotenv
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    def load_dotenv(): pass
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 API_KEY, URL = os.getenv("AI_AGENT_KEY"), os.getenv("URL")
@@ -127,7 +117,6 @@ class _Collector(ast.NodeVisitor):
             "rel_file": rel_file,
             "start_line": node.lineno,
             "end_line": node.end_lineno or node.lineno,
-            "start_file": node.lineno,
             "docstring": ast.get_docstring(node, clean=True),
             "source": ast.get_source_segment(self.source, node) or "",
             "ast_hash": ast_hash,
