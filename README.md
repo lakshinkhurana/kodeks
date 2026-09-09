@@ -1,201 +1,201 @@
-codin-cool
-==========
+# Codin-Cool
 
-codin-cool is an AI-powered code review SaaS that integrates with GitHub via a GitHub App. It listens for Pull Request events, analyzes the diff with an LLM, and (in later phases) posts review comments back to the PR.
+> **Context-Aware, Autonomous AI Code Review Engine for GitHub**
 
-Right now, Phase 1 focuses on authenticating as the GitHub App and fetching the raw PR diff. This README explains how to run the service locally and test the full webhook → GitHub → diff flow.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**Codin-Cool** is an event-driven GitHub App that conducts context-aware, automated code reviews on pull requests. Unlike traditional AI review tools that evaluate code diffs in isolation, Codin-Cool combines **AST-based static code analysis** with **large language models (Google Gemini)** to provide architecturally grounded feedback, automated inline GitHub comments, and maintainer notification digests.
 
 ---
 
-Local Setup
------------
+## System Architecture & Pipeline
+
+Codin-Cool operates on an asynchronous, event-driven pipeline designed for sub-second webhook ingestion, resilient background execution, and strict hallucination filtering.
+
+```mermaid
+flowchart TD
+    GH[GitHub Pull Request Event] -->|HMAC-SHA256 Signed Webhook| API[FastAPI Webhook Gateway]
+    API -->|Immediate 202 Accepted| GH
+    API -->|Async Background Task| WORKER[Review Pipeline Worker]
+
+    subgraph Auth & Extraction
+        WORKER --> AUTH[GitHub App JWT Auth]
+        AUTH -->|Installation Access Token| GH_API[GitHub REST API]
+        GH_API -->|Fetch PR Diff| DIFF[Diff Parser]
+        DIFF -->|Changed Files & Line Bounds| VALID[Diff Line Validator]
+    end
+
+    subgraph Architectural Context Engine
+        DIFF -->|Changed Files| SOT_QUERY[SOT Store Query]
+        REPO_AST[Repository AST & Call Graph] -->|Static Analysis| SOT_STORE[(Source of Truth Store)]
+        SOT_STORE -->|Impacted Regions & Upstream Callers| SOT_QUERY
+        SOT_QUERY -->|Bounded Context Snippet| PROMPT_BUILDER[Prompt Assembler]
+    end
+
+    subgraph LLM & Validation
+        DIFF -->|Patch Data| PROMPT_BUILDER
+        PROMPT_BUILDER -->|Diff + Architectural Context| LLM[Google Gemini API]
+        LLM -->|Structured JSON Review| PARSER[Comment Parser]
+        PARSER --> VALID
+        VALID -->|Prune Hallucinations & Invalid Lines| CLEAN_COMMENTS[Validated Comments]
+    end
+
+    subgraph Dispatch
+        CLEAN_COMMENTS -->|Submit Inline Review| GH_REVIEW[GitHub PR Review API]
+        CLEAN_COMMENTS -->|Maintainer Digest| EMAIL[SMTP Email Notifier]
+    end
+```
+
+---
+
+## How It Works
+
+### 1. Webhook Ingestion & Cryptographic Authentication
+* **FastAPI Gateway (`main.py`):** Receives GitHub webhook events (`pull_request: opened, synchronize`). Validates payload authenticity using HMAC-SHA256 signature verification (`X-Hub-Signature-256`).
+* **Non-blocking Dispatch:** Immediately returns HTTP `202 Accepted` to satisfy GitHub's 10-second webhook deadline and dispatches review workloads to FastAPI background workers.
+* **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
+
+### 2. Static Analysis & Source of Truth (SOT)
+Generic AI reviewers hallucinate architectural impact because they only see the diff chunk. Codin-Cool features an **AST-driven Source of Truth (SOT) engine** (`arch/sot/`):
+* **Deterministic AST Indexing:** Parses repository source code with Python's native `ast` module to identify functions, methods, classes, type signatures, and docstrings.
+* **Call Graph Resolution:** Traces inter-procedural function dependencies and call sites across modules.
+* **Topological Region Clustering:** Clusters interrelated modules into dependency regions and tracks external upstream callers.
+* **Bounded Context Projection:** When a PR modifies a file, the SOT identifies *only* the directly impacted regions and upstream callers, injecting a strictly bounded snippet (e.g., max 5 regions, 15 callers) into the model prompt.
+
+### 3. LLM Reasoning & Strict Schema Enforcement
+* **Prompt Assembly (`reviewer.py`):** Combines the code diff with the repository's architectural context, guiding Google Gemini to focus on logic flaws, security vulnerabilities, edge cases, and breaking changes.
+* **Structured JSON Output:** Demands machine-readable JSON responses specifying exact filenames, target lines, and actionable commentary.
+
+### 4. Hallucination Guardrails & Diff Line Mapping
+* **Line Validation (`core/diff_parser.py`):** LLMs frequently suggest comments on unchanged or non-existent lines. Codin-Cool inspects the unified diff and cross-checks every candidate comment against the physically added/modified lines on the `RIGHT` side of the diff hunk.
+* **Automatic Discard:** Any comment addressing unchanged lines, deleted lines, or incorrect files is discarded prior to submission.
+
+### 5. Multi-Channel Feedback Delivery
+* **Inline GitHub Reviews (`core/github_api.py`):** Formats validated comments into official GitHub PR inline comments and posts them in a single batch review (`EVENT: COMMENT`).
+* **Maintainer Notification Digests (`core/emailer.py`):** Transmits an HTML/plain-text summary of findings directly to repository maintainers via SMTP.
+
+---
+
+## Key Engineering Highlights
+
+* **Resilient Failsafe Design:** The SOT architectural enrichment is strictly **best-effort**. If the graph is missing, stale, or encountering an indexing error, the review pipeline gracefully falls back to diff-only analysis without crashing.
+* **Zero-Leak Secret Management:** Cryptographic private keys and webhook secrets are isolated via environment variables and excluded from version control.
+* **Deterministic & Reproducible:** Eliminates non-deterministic graph bloat by using AST content hashing (`sha256`) and structured provenance records (`ast` vs `model`).
+* **Comprehensive Test Suite:** Fully verified with unit tests covering diff chunk parsing, AST symbol extraction, JSON persistence, GitHub API review creation, and SMTP dispatch.
+
+---
+
+## Tech Stack
+
+* **Backend & Web:** Python 3.10+, FastAPI, Uvicorn, HTTPX, Pydantic
+* **Static Analysis:** Python `ast` parser, custom inter-module call-graph analyzer
+* **AI & LLM:** Google Gemini API
+* **Security & Auth:** PyJWT, Cryptography (RS256), HMAC (SHA256)
+* **Integrations:** GitHub Apps REST API v3, SMTP (smtplib)
+* **Testing:** Python `unittest`, `unittest.mock`
+
+---
+
+## Directory Structure
+
+```text
+codin-cool/
+├── arch/
+│   ├── graph.py             # AST parsing & static call-graph builder
+│   └── sot/                 # Source of Truth (SOT) engine
+│       ├── indexer.py       # Deterministic repository AST indexer
+│       ├── models.py        # Symbol facts, dependency edges & regions
+│       ├── store.py         # Document store for graph persistence
+│       └── verifier.py      # Bounded architectural prompt builder
+├── core/
+│   ├── diff_parser.py       # Unidiff parser & inline comment validator
+│   ├── emailer.py           # Multi-recipient SMTP notification delivery
+│   ├── github_api.py        # GitHub PR diff retrieval & review submission
+│   └── github_auth.py       # GitHub App JWT creation & installation tokens
+├── docs/                    # Architectural plans and specifications
+├── tests/                   # Automated test suite (Diff, Graph, SOT, Reviewer)
+├── main.py                  # FastAPI application & webhook entry point
+├── reviewer.py              # Review orchestrator & Gemini integration
+├── requirements.txt         # Production dependencies
+└── .env.example             # Environment configuration template
+```
+
+---
+
+## Local Development Setup
 
 ### 1. Prerequisites
+* Python 3.10 or higher
+* A registered [GitHub App](https://docs.github.com/en/apps/creating-github-apps) with:
+  * **Repository Permissions:** Pull requests (`Read and write`), Contents (`Read-only`), Metadata (`Read-only`)
+  * **Webhook Subscriptions:** `Pull request`
+* [ngrok](https://ngrok.com/) (or Cloudflare Tunnel) to expose your local server to GitHub webhooks
 
-- Python 3.10+ installed and available as `python`
-- A GitHub App already created with:
-  - Permissions: Pull Requests (read/write), Contents (read), Metadata (read)
-  - Subscribed to **Pull Request** events
-  - Installed on a test repo (e.g. `lakshinkhurana/test-repo`)
-- `ngrok` (or similar) installed for exposing your local FastAPI server to GitHub
-
-### 2. Clone and install dependencies
-
-In a shell:
-
+### 2. Installation
 ```bash
-cd c:\Lakshin\projects
-git clone <this-repo> codin-cool  # or open the existing directory
+# Clone the repository
+git clone https://github.com/lakshinkhurana/codin-cool.git
 cd codin-cool
 
+# Create and activate virtual environment
+python3 -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
 # Install dependencies
-python -m pip install -r requirements.txt
+pip install -r requirements.txt
 ```
 
-> Note: A `pyproject.toml` is also present if you prefer Poetry, but the simplest path is `python -m pip install -r requirements.txt`.
-
-### 3. Configure environment variables
-
-Create a `.env` file based on `.env.example`:
-
+### 3. Environment Configuration
+Copy the example environment file:
 ```bash
-cd c:\Lakshin\projects\codin-cool
-copy .env.example .env
+cp .env.example .env
 ```
 
-Then open `.env` and set:
+Configure the following variables in `.env`:
+```ini
+# GitHub App Configuration
+APP_ID=123456
+PRIVATE_KEY_PATH=secrets/your-app.private-key.pem
+GITHUB_WEBHOOK_SECRET=your_webhook_secret
 
-- `APP_ID`: The numeric App ID from your GitHub App settings
-- `PRIVATE_KEY_PATH`: Path to your GitHub App `.pem` private key file
-  - This can be absolute (e.g. `C:\Users\you\keys\codin-cool.private-key.pem`)
-  - Or relative to the project root (e.g. `secrets/codin-cool.private-key.pem`)
-- (Optional) `GITHUB_WEBHOOK_SECRET`: If you configured a webhook secret on the GitHub App, set the same value here so signatures can be verified.
+# AI Agent Configuration
+AI_AGENT_KEY=your_api_key
+AI_AGENT_URL=your_api_url
 
-> Important: The `.pem` file and `.env` are already ignored by `.gitignore`. Never commit them.
+# Email Notifications (Optional)
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_FROM=reviews@example.com
+SMTP_USERNAME=your_username
+SMTP_PASSWORD=your_password
+NOTIFICATION_EMAIL=maintainer@example.com
+```
 
----
-
-Running the FastAPI App
------------------------
-
-From the project root:
-
+### 4. Running the Server
+Start the development server with Uvicorn:
 ```bash
-cd c:\Lakshin\projects\codin-cool
-python -m uvicorn main:app --reload --port 8000
+python3 -m uvicorn main:app --reload --port 8000
 ```
 
-You should see Uvicorn start and listen on `http://127.0.0.1:8000`.
-
-The only exposed route right now is:
-
-- `POST /webhook` — GitHub will hit this with Pull Request events.
-
----
-
-Expose the Webhook with ngrok
------------------------------
-
-In a separate terminal, start ngrok to tunnel your local server:
-
+In a separate terminal, expose the server using ngrok:
 ```bash
 ngrok http 8000
 ```
+Update your GitHub App's **Webhook URL** to `https://<your-ngrok-subdomain>.ngrok-free.app/webhook`.
 
-Copy the HTTPS URL that ngrok prints, for example:
+---
 
-```text
-https://your-static-subdomain.ngrok.io
+## Running Automated Tests
+
+Run the complete test suite:
+```bash
+python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-You will use this as the base for the GitHub webhook URL.
-
 ---
 
-Configure the GitHub App Webhook
---------------------------------
+## License
 
-In your GitHub App settings:
-
-1. Set **Webhook URL** to:
-   - `https://your-static-subdomain.ngrok.io/webhook`
-2. If you use a webhook secret:
-   - Set **Webhook secret** to some strong string
-   - Put the *same* value in `GITHUB_WEBHOOK_SECRET` in your `.env`
-3. Ensure the app is **installed** on your test repo (e.g. `lakshinkhurana/test-repo`).
-
-The app should already be subscribed to **Pull Request** events.
-
----
-
-How Phase 1 Works
------------------
-
-The request flow is:
-
-1. **GitHub** sends a `POST /webhook` webhook to codin-cool when a PR is **opened** or **synchronized**.
-2. **`main.py`**:
-   - Reads the raw request body.
-   - Optionally verifies `X-Hub-Signature-256` against `GITHUB_WEBHOOK_SECRET`.
-   - Parses the JSON payload.
-   - Ignores events where `action` is not `\"opened\"` or `\"synchronize\"`.
-   - Extracts:
-     - `installation.id`
-     - `repository.full_name` (owner/repo)
-     - `pull_request.number`
-3. **`core/github_auth.py`**:
-   - Builds a GitHub App JWT from `APP_ID` + the `.pem` private key.
-   - Calls `POST /app/installations/{installation_id}/access_tokens` to obtain an **installation access token**.
-4. **`core/github_api.py`**:
-   - Calls `GET /repos/{owner}/{repo}/pulls/{pull_number}` with:
-     - `Authorization: Bearer <installation_token>`
-     - `Accept: application/vnd.github.diff`
-   - Returns the raw diff text.
-5. **`main.py`** prints the diff to the terminal and always returns `200 OK` to GitHub.
-
-Later phases will send this diff to an LLM, parse structured comments, and post them back to the PR.
-
----
-
-Testing the End-to-End Workflow
--------------------------------
-
-With everything running:
-
-1. Ensure:
-   - Uvicorn is running: `python -m uvicorn main:app --reload --port 8000`
-   - ngrok is running and pointing to port 8000
-   - Your GitHub App is configured with the ngrok URL + `/webhook`
-2. Go to your test repo (e.g. `lakshinkhurana/test-repo`) and:
-   - **Create a new branch**
-   - Make some code changes
-   - **Open a Pull Request** targeting the default branch
-3. Watch the terminal where Uvicorn is running.
-   - You should see the raw diff printed, starting with lines like:
-
-```text
-diff --git a/...
-index ...
---- a/...
-+++ b/...
-@@ -1,4 +1,6 @@
-...
-```
-
-4. Make another commit on the PR branch and push it.
-   - GitHub will send a `synchronize` event.
-   - You should again see the new diff printed.
-
-If you see the diffs printed, Phase 1 is working correctly.
-
----
-
-Troubleshooting
----------------
-
-- **No webhook hits / nothing printed**
-  - Check that ngrok is running and the URL in the GitHub App matches `https://.../webhook`.
-  - Confirm the app is installed on the repo where you opened the PR.
-  - Check the **Recent Deliveries** section in your GitHub App’s webhook settings for errors.
-
-- **Signature verification failures**
-  - If you set a webhook secret in GitHub, ensure `GITHUB_WEBHOOK_SECRET` in `.env` is exactly the same.
-  - To temporarily disable verification for local dev, remove `GITHUB_WEBHOOK_SECRET` from `.env` (the code will skip verification when the secret is not set).
-
-- **Auth errors / 401 from GitHub**
-  - Double-check `APP_ID` and `PRIVATE_KEY_PATH` in `.env`.
-  - Confirm the `.pem` file matches the current private key for your GitHub App.
-
-- **Import errors / module not found**
-  - Ensure you’re running commands from the project root (`c:\Lakshin\projects\codin-cool`).
-  - Confirm dependencies are installed: `python -m pip install -r requirements.txt`.
-
-Once this Phase 1 flow is stable, the next step is wiring the fetched diff into an LLM pipeline and posting structured review comments back to GitHub.
-PR Reviews and Email Notifications
-----------------------------------
-
-On `pull_request` events with an `opened` or `synchronize` action, Codin-Cool now acknowledges the webhook with `202 Accepted` and runs the review in a FastAPI background task. The task fetches the diff, asks the LLM for JSON comments, accepts comments only when their file and line correspond to an added line, and posts the result as a GitHub pull-request review.
-
-Recommendation emails are sent only after GitHub accepts that review. GitHub Apps cannot reliably retrieve an installation owner's private email address, so configure the recipient explicitly. `NOTIFICATION_EMAILS_JSON` is a JSON object keyed by either `owner/repository` or installation ID; repository keys take precedence. `NOTIFICATION_EMAIL` is a single-recipient fallback for local development.
-
-Configure SMTP with `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_USE_TLS`. The `.env.example` file contains the complete setup template. This mapping is intentionally configuration-based for the current milestone; installation onboarding and durable storage belong in the later scalability phase.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
