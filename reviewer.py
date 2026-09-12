@@ -162,58 +162,85 @@ def _get_git_head_sha(repo_dir: Path) -> str | None:
     return None
 
 
+_indexing_locks: set[str] = set()
+
+
 def _get_sot_context(
     repository: str,
     changed_files: list[str],
     pr_head_sha: str,
     sot_store: Any | None = None,
+    token: str | None = None,
+    base_ref: str = "main",
 ) -> str | None:
-    """Safely enrich review with SOT context; fails open on any error."""
+    """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
     try:
-        from arch.sot import build_sot_context_prompt, get_default_store, index_repository
+        from arch.sot import (
+            build_sot_context_prompt,
+            get_default_store,
+            index_remote_repository_tarball,
+            index_repository,
+        )
         store = sot_store or get_default_store(repository)
 
-        stored_sha = store.get_commit_sha(repository)
-        has_symbols = bool(store.get_symbols(repository))
-
-        if has_symbols and stored_sha and stored_sha == pr_head_sha:
-            context = build_sot_context_prompt(repository, changed_files, store, pr_head_sha)
+        if bool(store.get_symbols(repository)):
+            version_sha = store.get_commit_sha(repository) or "HEAD"
+            context = build_sot_context_prompt(repository, changed_files, store, version_sha)
             if context:
                 logger.info(
-                    "SOT enriched review for %s @ %s (context_len=%d)",
+                    "SOT enriched review for %s @ %s using base SOT (len=%d)",
                     repository, pr_head_sha[:7], len(context)
                 )
             return context or None
 
-        # SOT missing or stale; look for a local repository clone
         owner, repo_name = repository.split("/", 1) if "/" in repository else ("", repository)
         local_repo_dir = _resolve_local_repo_path(repo_name)
-        if not local_repo_dir:
-            logger.info("SOT unavailable for %s (no SOT file and no local checkout found)", repository)
+        if local_repo_dir:
+            local_sha = _get_git_head_sha(local_repo_dir) or "HEAD"
+            logger.info("Indexing SOT for %s at %s from local checkout", repository, local_sha[:7])
+            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store)
+        elif token:
+            logger.info("Indexing SOT for %s from remote tarball @ %s", repository, base_ref)
+            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_ref, store=store)
+        else:
+            logger.info("SOT unavailable for %s (no SOT file, local checkout, or token)", repository)
             return None
 
-        local_sha = _get_git_head_sha(local_repo_dir)
-        if local_sha != pr_head_sha:
-            logger.info(
-                "SOT unavailable for %s: local checkout at %s, PR head is %s",
-                repository, (local_sha[:7] if local_sha else "unknown"), pr_head_sha[:7]
-            )
-            return None
-
-        # Local checkout matches PR head; index it and persist SOT
-        logger.info("Indexing SOT for %s at %s from %s", repository, pr_head_sha[:7], local_repo_dir)
-        index_repository(local_repo_dir, repository, commit_sha=pr_head_sha, store=store)
-        context = build_sot_context_prompt(repository, changed_files, store, pr_head_sha)
-        if context:
-            logger.info(
-                "SOT indexed and enriched review for %s @ %s (context_len=%d)",
-                repository, pr_head_sha[:7], len(context)
-            )
+        version_sha = store.get_commit_sha(repository) or "HEAD"
+        context = build_sot_context_prompt(repository, changed_files, store, version_sha)
         return context or None
 
     except Exception as exc:
         logger.warning("SOT enrichment failed gracefully: %s", exc)
         return None
+
+
+def process_push_indexing(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    commit_sha: str,
+) -> None:
+    """Indexes SOT on push to the repository default branch."""
+    repository = f"{owner}/{repo}"
+    if repository in _indexing_locks:
+        logger.info("Indexing already active for %s, skipping duplicate push", repository)
+        return
+    _indexing_locks.add(repository)
+    try:
+        from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
+        store = get_default_store(repository)
+        local_repo_dir = _resolve_local_repo_path(repo)
+        if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
+            index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
+        else:
+            token = get_installation_token(installation_id)
+            index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
+        logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
+    except Exception as exc:
+        logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
+    finally:
+        _indexing_locks.discard(repository)
 
 
 def sendRequest(
@@ -224,6 +251,7 @@ def sendRequest(
     head_sha: str,
     notification_email: str | None = None,
     sot_store: Any | None = None,
+    base_ref: str = "main",
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
     diff = fetch_pr_diff(token, owner, repo, pr_number)
@@ -236,7 +264,9 @@ def sendRequest(
     from core.diff_parser import changed_lines_by_file
     changed_files = list(changed_lines_by_file(diff).keys())
     if changed_files:
-        sot_context = _get_sot_context(repository, changed_files, head_sha, sot_store)
+        sot_context = _get_sot_context(
+            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref
+        )
 
     result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:
@@ -275,6 +305,7 @@ def process_pull_request_review(
     repo: str,
     pr_number: int,
     head_sha: str,
+    base_ref: str = "main",
 ) -> ReviewResult:
     """Background entry point for a webhook-triggered pull-request review."""
     try:
@@ -284,7 +315,7 @@ def process_pull_request_review(
         return ReviewResult(success=False, error="GitHub authentication failed")
 
     recipient = resolve_notification_email(installation_id, f"{owner}/{repo}")
-    result = sendRequest(token, owner, repo, pr_number, head_sha, recipient)
+    result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref)
     if result.success:
         logger.info(
             "Completed review for %s/%s PR #%s with %s comment(s)",

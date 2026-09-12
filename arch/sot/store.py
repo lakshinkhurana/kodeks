@@ -122,6 +122,21 @@ class SourceOfTruthStore:
         except Exception as exc:
             logger.warning("Failed to persist SoT: %s", exc)
 
+    def replace_snapshot(
+        self,
+        repository: str,
+        commit_sha: str,
+        symbols: list[SymbolFact],
+        edges: list[DependencyEdge],
+        regions: list[DependencyRegion],
+    ) -> None:
+        """Atomic snapshot swap: cleanly replaces stale symbols, edges, and regions for repository."""
+        self._commit_shas[repository] = commit_sha
+        self._symbols[repository] = {s.id: s for s in symbols}
+        self._edges[repository] = edges
+        self._regions[repository] = {r.id: r for r in regions}
+        self._persist()
+
     def save_symbols(self, symbols: list[SymbolFact]) -> None:
         for s in symbols:
             self._symbols.setdefault(s.repository, {})[s.id] = s

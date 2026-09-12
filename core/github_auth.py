@@ -32,12 +32,31 @@ def _private_key() -> str:
     return path.read_text(encoding="utf-8")
 
 
+# ponytail: syncs clock against GitHub Date header to handle local RTC timezone drift
+_clock_offset: float | None = None
+
+
+def _current_github_time() -> int:
+    global _clock_offset
+    if _clock_offset is None:
+        try:
+            import calendar
+            import email.utils
+            resp = httpx.get("https://api.github.com", timeout=5)
+            date_header = resp.headers.get("Date")
+            if date_header:
+                _clock_offset = calendar.timegm(email.utils.parsedate(date_header)) - time.time()
+        except Exception:
+            _clock_offset = 0.0
+    return int(time.time() + (_clock_offset or 0.0))
+
+
 def _create_jwt() -> str:
     app_id = os.getenv("APP_ID")
     if not app_id:
         raise ValueError("APP_ID environment variable is not set")
-    now = int(time.time())
-    return jwt.encode({"iat": now, "exp": now + 600, "iss": app_id}, _private_key(), algorithm="RS256")
+    now = _current_github_time()
+    return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": app_id}, _private_key(), algorithm="RS256")
 
 
 def get_installation_token(installation_id: int) -> str:
@@ -54,6 +73,11 @@ def get_installation_token(installation_id: int) -> str:
         },
         timeout=30,
     )
+    if response.status_code >= 400:
+        import logging
+        logging.getLogger(__name__).error(
+            "GitHub token request failed (%s): %s", response.status_code, response.text
+        )
     response.raise_for_status()
     token = response.json().get("token")
     if not token:

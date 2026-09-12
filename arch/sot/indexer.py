@@ -81,9 +81,7 @@ def index_repository(
             )
             symbol_facts.append(fact)
 
-    target_store.save_symbols(symbol_facts)
-
-    # Build and save call graph edges
+    # Build call graph edges
     raw_edges = build_global_graph(raw_functions)
     edges: list[DependencyEdge] = []
     callers_by_callee: dict[str, set[str]] = defaultdict(set)
@@ -101,7 +99,6 @@ def index_repository(
                 commit_sha=commit_sha,
             )
         )
-    target_store.save_edges(edges)
 
     # Cluster into versioned dependency regions
     module_clusters: dict[str, list[str]] = defaultdict(list)
@@ -130,7 +127,7 @@ def index_repository(
         )
         regions.append(region)
 
-    target_store.save_regions(regions)
+    target_store.replace_snapshot(repository, commit_sha, symbol_facts, edges, regions)
 
     return {
         "repository": repository,
@@ -141,3 +138,36 @@ def index_repository(
         "commit_sha": commit_sha,
         "storage_path": str(target_store.storage_path) if target_store.storage_path else None,
     }
+
+
+def index_remote_repository_tarball(
+    token: str,
+    owner: str,
+    repo: str,
+    commit_sha: str = "HEAD",
+    store: SourceOfTruthStore | None = None,
+) -> dict[str, Any]:
+    """Downloads remote repository tarball to ephemeral tempdir, indexes SOT, and cleans up."""
+    import tarfile
+    import tempfile
+    import httpx
+
+    repository = f"{owner}/{repo}"
+    url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    with tempfile.TemporaryDirectory(prefix=f"sot_{owner}_{repo}_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=60.0) as resp:
+            resp.raise_for_status()
+            with tarfile.open(fileobj=resp.raw, mode="r|*") as tar:
+                try:
+                    tar.extractall(path=tmp_path, filter="data")
+                except TypeError:
+                    tar.extractall(path=tmp_path)
+
+        extracted_root = next(tmp_path.iterdir())
+        return index_repository(extracted_root, repository, commit_sha=commit_sha, store=store)

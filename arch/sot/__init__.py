@@ -1,6 +1,6 @@
 """Source of Truth (SoT) repository intelligence package."""
 
-from arch.sot.indexer import index_repository
+from arch.sot.indexer import index_remote_repository_tarball, index_repository
 from arch.sot.models import (
     DependencyEdge,
     DependencyRegion,
@@ -21,6 +21,7 @@ __all__ = [
     "KnowledgeHypothesis",
     "Provenance",
     "index_repository",
+    "index_remote_repository_tarball",
     "build_sot_context_prompt",
     "record_candidate_hypothesis",
 ]
