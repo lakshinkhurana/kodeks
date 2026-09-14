@@ -26,15 +26,22 @@ def changed_lines_by_file(diff: str) -> dict[str, set[int]]:
     return dict(result)
 
 
-def validate_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20) -> list[dict[str, object]]:
+def partition_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20) -> tuple[list[dict[str, object]], list[str]]:
     changed = changed_lines_by_file(diff)
-    validated: list[dict[str, object]] = []
+    inline: list[dict[str, object]] = []
+    general: list[str] = []
     for comment in comments:
         path, line, body = comment.get("file"), comment.get("line"), comment.get("comment")
-        if not isinstance(path, str) or not isinstance(line, int) or not isinstance(body, str):
+        if not isinstance(body, str) or not body.strip():
             continue
-        if line in changed.get(path, set()) and body.strip():
-            validated.append({"path": path, "line": line, "side": "RIGHT", "body": body.strip()})
-        if len(validated) >= max_comments:
-            break
-    return validated
+        if isinstance(path, str) and isinstance(line, int) and line in changed.get(path, set()):
+            if len(inline) < max_comments:
+                inline.append({"path": path, "line": line, "side": "RIGHT", "body": body.strip()})
+        else:
+            loc = f" (`{path}:{line}`)" if path and line else f" (`{path}`)" if path else ""
+            general.append(f"{body.strip()}{loc}")
+    return inline, general
+
+
+def validate_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20) -> list[dict[str, object]]:
+    return partition_review_comments(comments, diff, max_comments)[0]

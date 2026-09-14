@@ -27,14 +27,26 @@ def fetch_pr_diff(token: str, owner: str, repo: str, pr_number: int) -> str | No
         return None
 
 
-def create_pr_review(token: str, owner: str, repo: str, pr_number: int, head_sha: str, comments: list[dict[str, object]]) -> dict | None:
-    if not comments:
+def create_pr_review(
+    token: str,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    comments: list[dict[str, object]],
+    body: str = "Codin-Cool automated review",
+    event: str = "COMMENT",
+) -> dict | None:
+    if not comments and not body:
         return None
     try:
+        payload: dict[str, object] = {"commit_id": head_sha, "body": body, "event": event}
+        if comments:
+            payload["comments"] = comments
         response = httpx.post(
             f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
             headers=_headers(token),
-            json={"commit_id": head_sha, "body": "Codin-Cool automated review", "event": "COMMENT", "comments": comments},
+            json=payload,
             timeout=30,
         )
         if hasattr(response, "raise_for_status"):

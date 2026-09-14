@@ -42,12 +42,25 @@ class ReviewerParsingTests(unittest.TestCase):
         )
         self.assertEqual(parsed[0]["line"], 5)
 
+    def test_partition_review_comments_splits_inline_and_general(self):
+        from core.diff_parser import partition_review_comments
+        comments = [
+            {"file": "app.py", "line": 5, "comment": "Valid inline on added line."},
+            {"file": "notifications/dispatcher.py", "line": 23, "comment": "Cross-file broken caller."},
+        ]
+        inline, general = partition_review_comments(comments, DIFF)
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0]["line"], 5)
+        self.assertEqual(len(general), 1)
+        self.assertIn("Cross-file broken caller", general[0])
+        self.assertIn("notifications/dispatcher.py:23", general[0])
+
     def test_posts_and_emails_only_validated_comments(self):
         llm_result = ReviewResult(
             success=True,
             comments=[
                 {"file": "app.py", "line": 5, "comment": "Validate this input."},
-                {"file": "app.py", "line": 4, "comment": "Invalid location."},
+                {"file": "notifications/dispatcher.py", "line": 23, "comment": "External caller broken."},
             ],
         )
         with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
@@ -63,6 +76,10 @@ class ReviewerParsingTests(unittest.TestCase):
         self.assertTrue(result.email_sent)
         self.assertEqual(result.comments[0]["line"], 5)
         post_review.assert_called_once()
+        # Ensure general findings were delivered in the review body
+        call_kwargs = post_review.call_args.kwargs
+        self.assertIn("Cross-File & Contract Impact", call_kwargs.get("body", ""))
+        self.assertIn("External caller broken", call_kwargs.get("body", ""))
         send_email.assert_called_once()
 
     def test_send_request_enriches_llm_with_sot_context(self):
@@ -71,11 +88,13 @@ class ReviewerParsingTests(unittest.TestCase):
             "reviewer._get_sot_context", return_value="=== ARCH CONTEXT ==="
         ) as mock_sot, patch(
             "reviewer._request_llm_review", return_value=llm_result
-        ) as mock_llm:
+        ) as mock_llm, patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ):
             sendRequest("token", "owner", "repo", 1, "sha123")
 
         mock_sot.assert_called_once_with(
-            "owner/repo", ["app.py"], "sha123", None, token="token", base_ref="main"
+            "owner/repo", ["app.py"], "sha123", None, token="token", base_ref="main", diff=DIFF
         )
         mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
 

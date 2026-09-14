@@ -20,7 +20,19 @@ API_KEY = os.getenv("AI_AGENT_KEY")
 URL = os.getenv("URL")
 
 
-PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff), and comment (concise fix guidance). Return [] when there are no findings.\n\nPR DIFF:\n\n"""
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Return [] when clean.
+
+Review Rules:
+1. Root-cause contract fidelity: Never recommend renaming presentation keys, variables, or caller contracts to match a broken callee return value. Fix the offending function definition.
+2. Async/Sync safety: Check SOT callee contracts. Invoking synchronous functions with 'await' causes fatal runtime TypeError.
+3. Compensation safety: In rollback/exception handlers, never release, refund, or compensate resources that were never successfully acquired.
+4. Dimensional & Fiscal math: Verify unit conversions (e.g. rate in decimal [0..1] vs percentage [0..100] requires /100). Verify discounts are not deducted twice.
+5. In-place mutation: Flag unintended in-place mutation of caller arguments or shared state.
+6. Cross-file impacts: If a modified function's signature or return contract breaks external callers in unchanged files, report the broken caller.
+
+PR DIFF:
+
+"""
 
 
 @dataclass
@@ -172,6 +184,7 @@ def _get_sot_context(
     sot_store: Any | None = None,
     token: str | None = None,
     base_ref: str = "main",
+    diff: str | None = None,
 ) -> str | None:
     """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
     try:
@@ -185,7 +198,7 @@ def _get_sot_context(
 
         if bool(store.get_symbols(repository)):
             version_sha = store.get_commit_sha(repository) or "HEAD"
-            context = build_sot_context_prompt(repository, changed_files, store, version_sha)
+            context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
             if context:
                 logger.info(
                     "SOT enriched review for %s @ %s using base SOT (len=%d)",
@@ -207,7 +220,7 @@ def _get_sot_context(
             return None
 
         version_sha = store.get_commit_sha(repository) or "HEAD"
-        context = build_sot_context_prompt(repository, changed_files, store, version_sha)
+        context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
         return context or None
 
     except Exception as exc:
@@ -261,25 +274,35 @@ def sendRequest(
     repository = f"{owner}/{repo}"
     sot_context = None
 
-    from core.diff_parser import changed_lines_by_file
+    from core.diff_parser import changed_lines_by_file, partition_review_comments
     changed_files = list(changed_lines_by_file(diff).keys())
     if changed_files:
         sot_context = _get_sot_context(
-            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref
+            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff
         )
 
     result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:
+        create_pr_review(
+            token, owner, repo, pr_number, head_sha, [],
+            body=f"⚠️ **Codin-Cool Review Incomplete:** {result.error}"
+        )
         return result
 
-    valid_comments = validate_review_comments(result.comments, diff)
+    valid_comments, general_findings = partition_review_comments(result.comments, diff)
 
-    if not valid_comments:
-        logger.info("No valid inline review comments for %s/%s PR #%s", owner, repo, pr_number)
-        result.comments = []
-        return result
+    body = "### Codin-Cool Automated Review\n\n"
+    if general_findings:
+        body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
+    if not valid_comments and not general_findings:
+        body += "✅ No issues identified. Automated verification passed."
+        event = "APPROVE"
+    else:
+        event = "COMMENT"
 
-    review = create_pr_review(token, owner, repo, pr_number, head_sha, valid_comments)
+    review = create_pr_review(
+        token, owner, repo, pr_number, head_sha, valid_comments, body=body, event=event
+    )
     if review is None:
         return ReviewResult(
             success=False,

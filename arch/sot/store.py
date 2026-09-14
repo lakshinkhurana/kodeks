@@ -152,6 +152,16 @@ class SourceOfTruthStore:
     def get_symbol(self, repository: str, symbol_id: str) -> SymbolFact | None:
         return self._symbols.get(repository, {}).get(symbol_id)
 
+    def find_symbols_by_name(self, repository: str, name: str) -> list[SymbolFact]:
+        return [s for s in self._symbols.get(repository, {}).values() if s.name == name or s.qualname.endswith(f".{name}")]
+
+    def get_callers_for_symbol(self, repository: str, symbol_id: str) -> list[DependencyEdge]:
+        short_name = symbol_id.split(".")[-1]
+        return [
+            e for e in self._edges.get(repository, [])
+            if e.to_symbol == symbol_id or e.to_symbol.endswith(f".{symbol_id}") or e.to_symbol.endswith(f".{short_name}")
+        ]
+
     def save_edges(self, edges: list[DependencyEdge]) -> None:
         for e in edges:
             curr = self._edges.setdefault(e.repository, [])
