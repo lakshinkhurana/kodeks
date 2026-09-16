@@ -2,16 +2,17 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-
-import requests
+from pathlib import Path
+from typing import Any
+import httpx
 from dotenv import load_dotenv
+
+load_dotenv()
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import create_pr_review, fetch_pr_diff
 from core.github_auth import get_installation_token
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,19 @@ API_KEY = os.getenv("AI_AGENT_KEY")
 URL = os.getenv("URL")
 
 
-PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff), and comment (concise fix guidance). Return [] when there are no findings.\n\nPR DIFF:\n\n"""
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Return [] when clean.
+
+Review Rules:
+1. Root-cause contract fidelity: Never recommend renaming presentation keys, variables, or caller contracts to match a broken callee return value. Fix the offending function definition.
+2. Async/Sync safety: Check SOT callee contracts. Invoking synchronous functions with 'await' causes fatal runtime TypeError.
+3. Compensation safety: In rollback/exception handlers, never release, refund, or compensate resources that were never successfully acquired.
+4. Dimensional & Fiscal math: Verify unit conversions (e.g. rate in decimal [0..1] vs percentage [0..100] requires /100). Verify discounts are not deducted twice.
+5. In-place mutation: Flag unintended in-place mutation of caller arguments or shared state.
+6. Cross-file impacts: If a modified function's signature or return contract breaks external callers in unchanged files, report the broken caller.
+
+PR DIFF:
+
+"""
 
 
 @dataclass
@@ -35,25 +48,7 @@ class ReviewResult:
     email_sent: bool = False
 
 
-def _parse_comments(text: str) -> list[dict[str, object]]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = "\n".join(text.splitlines()[1:-1]).strip()
-    parsed = json.loads(text)
-    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
-        raise ValueError("LLM response must be a JSON array of objects")
-    return parsed
-
-
-class ReviewError(Exception):
-    """Base error for reviewer failures."""
-
-
-class DiffFetchError(ReviewError):
-    """Raised when a PR diff cannot be fetched or used."""
-
-
-class LLMResponseError(ReviewError):
+class LLMResponseError(ValueError):
     """Raised when the LLM response is not a usable review comment array."""
 
 
@@ -82,23 +77,28 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
     return parsed
 
 
-def _request_llm_review(diff: str) -> ReviewResult:
+def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResult:
     if not URL or not API_KEY:
         logger.error("LLM request cannot be sent because URL or AI_AGENT_KEY is missing")
         return ReviewResult(success=False, error="LLM configuration is missing")
 
-    payload = {"contents": [{"role": "user", "parts": [{"text": PROMPT + diff}]}]}
+    full_prompt = PROMPT
+    if sot_context:
+        full_prompt = f"{sot_context}\n\n{PROMPT}"
+    full_prompt += diff
+
+    payload = {"contents": [{"role": "user", "parts": [{"text": full_prompt}]}]}
     try:
-        response = requests.post(
+        response = httpx.post(
             f"{URL}?key={API_KEY}",
             headers={"Content-Type": "application/json"},
             json=payload,
             timeout=30,
         )
-    except requests.Timeout:
+    except httpx.TimeoutException:
         logger.exception("LLM request timed out")
         return ReviewResult(success=False, error="LLM request timed out", retryable=True)
-    except requests.RequestException:
+    except httpx.HTTPError:
         logger.exception("LLM request failed")
         return ReviewResult(success=False, error="LLM request failed", retryable=True)
 
@@ -141,6 +141,121 @@ def _request_llm_review(diff: str) -> ReviewResult:
     )
 
 
+def _resolve_local_repo_path(repo_name: str) -> Path | None:
+    raw_root = os.getenv("REPOS_ROOT_DIR")
+    candidates = []
+    if raw_root and raw_root.strip():
+        candidates.append(Path(raw_root.strip()) / repo_name)
+    candidates.extend([
+        Path.cwd().parent / repo_name,
+        Path.cwd().parent / repo_name.replace("-", "_"),
+        Path.cwd() if Path.cwd().name == repo_name else None,
+    ])
+    for c in candidates:
+        if c and c.is_dir() and (c / ".git").is_dir():
+            return c
+    return None
+
+
+def _get_git_head_sha(repo_dir: Path) -> str | None:
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception as exc:
+        logger.debug("Failed to read HEAD from %s: %s", repo_dir, exc)
+    return None
+
+
+_indexing_locks: set[str] = set()
+
+
+def _get_sot_context(
+    repository: str,
+    changed_files: list[str],
+    pr_head_sha: str,
+    sot_store: Any | None = None,
+    token: str | None = None,
+    base_ref: str = "main",
+    diff: str | None = None,
+) -> str | None:
+    """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
+    try:
+        from arch.sot import (
+            build_sot_context_prompt,
+            get_default_store,
+            index_remote_repository_tarball,
+            index_repository,
+        )
+        store = sot_store or get_default_store(repository)
+
+        if bool(store.get_symbols(repository)):
+            version_sha = store.get_commit_sha(repository) or "HEAD"
+            context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
+            if context:
+                logger.info(
+                    "SOT enriched review for %s @ %s using base SOT (len=%d)",
+                    repository, pr_head_sha[:7], len(context)
+                )
+            return context or None
+
+        owner, repo_name = repository.split("/", 1) if "/" in repository else ("", repository)
+        local_repo_dir = _resolve_local_repo_path(repo_name)
+        if local_repo_dir:
+            local_sha = _get_git_head_sha(local_repo_dir) or "HEAD"
+            logger.info("Indexing SOT for %s at %s from local checkout", repository, local_sha[:7])
+            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store)
+        elif token:
+            logger.info("Indexing SOT for %s from remote tarball @ %s", repository, base_ref)
+            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_ref, store=store)
+        else:
+            logger.info("SOT unavailable for %s (no SOT file, local checkout, or token)", repository)
+            return None
+
+        version_sha = store.get_commit_sha(repository) or "HEAD"
+        context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
+        return context or None
+
+    except Exception as exc:
+        logger.warning("SOT enrichment failed gracefully: %s", exc)
+        return None
+
+
+def process_push_indexing(
+    installation_id: int,
+    owner: str,
+    repo: str,
+    commit_sha: str,
+) -> None:
+    """Indexes SOT on push to the repository default branch."""
+    repository = f"{owner}/{repo}"
+    if repository in _indexing_locks:
+        logger.info("Indexing already active for %s, skipping duplicate push", repository)
+        return
+    _indexing_locks.add(repository)
+    try:
+        from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
+        store = get_default_store(repository)
+        local_repo_dir = _resolve_local_repo_path(repo)
+        if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
+            index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
+        else:
+            token = get_installation_token(installation_id)
+            index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
+        logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
+    except Exception as exc:
+        logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
+    finally:
+        _indexing_locks.discard(repository)
+
+
 def sendRequest(
     token: str,
     owner: str,
@@ -148,23 +263,46 @@ def sendRequest(
     pr_number: int,
     head_sha: str,
     notification_email: str | None = None,
+    sot_store: Any | None = None,
+    base_ref: str = "main",
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
     diff = fetch_pr_diff(token, owner, repo, pr_number)
     if not diff or not diff.strip():
         return ReviewResult(success=False, error="No diff to be evaluated")
 
-    result = _request_llm_review(diff)
+    repository = f"{owner}/{repo}"
+    sot_context = None
+
+    from core.diff_parser import changed_lines_by_file, partition_review_comments
+    changed_files = list(changed_lines_by_file(diff).keys())
+    if changed_files:
+        sot_context = _get_sot_context(
+            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff
+        )
+
+    result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:
+        create_pr_review(
+            token, owner, repo, pr_number, head_sha, [],
+            body=f"⚠️ **Codin-Cool Review Incomplete:** {result.error}"
+        )
         return result
 
-    valid_comments = validate_review_comments(result.comments, diff)
-    if not valid_comments:
-        logger.info("No valid inline review comments for %s/%s PR #%s", owner, repo, pr_number)
-        result.comments = []
-        return result
+    valid_comments, general_findings = partition_review_comments(result.comments, diff)
 
-    review = create_pr_review(token, owner, repo, pr_number, head_sha, valid_comments)
+    body = "### Codin-Cool Automated Review\n\n"
+    if general_findings:
+        body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
+    if not valid_comments and not general_findings:
+        body += "✅ No issues identified. Automated verification passed."
+        event = "APPROVE"
+    else:
+        event = "COMMENT"
+
+    review = create_pr_review(
+        token, owner, repo, pr_number, head_sha, valid_comments, body=body, event=event
+    )
     if review is None:
         return ReviewResult(
             success=False,
@@ -176,7 +314,7 @@ def sendRequest(
     result.review_url = review.get("html_url") if isinstance(review, dict) else None
     result.email_sent = send_review_email(
         notification_email,
-        f"{owner}/{repo}",
+        repository,
         pr_number,
         valid_comments,
         result.review_url,
@@ -190,6 +328,7 @@ def process_pull_request_review(
     repo: str,
     pr_number: int,
     head_sha: str,
+    base_ref: str = "main",
 ) -> ReviewResult:
     """Background entry point for a webhook-triggered pull-request review."""
     try:
@@ -199,7 +338,7 @@ def process_pull_request_review(
         return ReviewResult(success=False, error="GitHub authentication failed")
 
     recipient = resolve_notification_email(installation_id, f"{owner}/{repo}")
-    result = sendRequest(token, owner, repo, pr_number, head_sha, recipient)
+    result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref)
     if result.success:
         logger.info(
             "Completed review for %s/%s PR #%s with %s comment(s)",

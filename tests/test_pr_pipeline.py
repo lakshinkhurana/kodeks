@@ -42,15 +42,30 @@ class ReviewerParsingTests(unittest.TestCase):
         )
         self.assertEqual(parsed[0]["line"], 5)
 
+    def test_partition_review_comments_splits_inline_and_general(self):
+        from core.diff_parser import partition_review_comments
+        comments = [
+            {"file": "app.py", "line": 5, "comment": "Valid inline on added line."},
+            {"file": "notifications/dispatcher.py", "line": 23, "comment": "Cross-file broken caller."},
+        ]
+        inline, general = partition_review_comments(comments, DIFF)
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0]["line"], 5)
+        self.assertEqual(len(general), 1)
+        self.assertIn("Cross-file broken caller", general[0])
+        self.assertIn("notifications/dispatcher.py:23", general[0])
+
     def test_posts_and_emails_only_validated_comments(self):
         llm_result = ReviewResult(
             success=True,
             comments=[
                 {"file": "app.py", "line": 5, "comment": "Validate this input."},
-                {"file": "app.py", "line": 4, "comment": "Invalid location."},
+                {"file": "notifications/dispatcher.py", "line": 23, "comment": "External caller broken."},
             ],
         )
         with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value=None
+        ), patch(
             "reviewer._request_llm_review", return_value=llm_result
         ), patch(
             "reviewer.create_pr_review", return_value={"html_url": "https://github.com/owner/repo/pull/1"}
@@ -61,7 +76,27 @@ class ReviewerParsingTests(unittest.TestCase):
         self.assertTrue(result.email_sent)
         self.assertEqual(result.comments[0]["line"], 5)
         post_review.assert_called_once()
+        # Ensure general findings were delivered in the review body
+        call_kwargs = post_review.call_args.kwargs
+        self.assertIn("Cross-File & Contract Impact", call_kwargs.get("body", ""))
+        self.assertIn("External caller broken", call_kwargs.get("body", ""))
         send_email.assert_called_once()
+
+    def test_send_request_enriches_llm_with_sot_context(self):
+        llm_result = ReviewResult(success=True, comments=[])
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value="=== ARCH CONTEXT ==="
+        ) as mock_sot, patch(
+            "reviewer._request_llm_review", return_value=llm_result
+        ) as mock_llm, patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ):
+            sendRequest("token", "owner", "repo", 1, "sha123")
+
+        mock_sot.assert_called_once_with(
+            "owner/repo", ["app.py"], "sha123", None, token="token", base_ref="main", diff=DIFF
+        )
+        mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
 
 
 class GitHubReviewTests(unittest.TestCase):
@@ -107,6 +142,51 @@ class EmailTests(unittest.TestCase):
                 )
             )
         smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+
+
+class PushWebhookTests(unittest.TestCase):
+    def test_push_to_default_branch_enqueues_indexing(self):
+        from fastapi.testclient import TestClient
+        from main import app
+        import json
+
+        client = TestClient(app)
+        payload = {
+            "ref": "refs/heads/main",
+            "after": "abc456def",
+            "repository": {"full_name": "owner/repo", "default_branch": "main"},
+            "installation": {"id": 123},
+        }
+        with patch("reviewer.process_push_indexing") as mock_index:
+            response = client.post(
+                "/webhook",
+                headers={"X-GitHub-Event": "push", "Content-Type": "application/json"},
+                content=json.dumps(payload),
+            )
+            self.assertEqual(response.status_code, 202)
+            mock_index.assert_called_once_with(123, "owner", "repo", "abc456def")
+
+    def test_push_to_feature_branch_is_ignored(self):
+        from fastapi.testclient import TestClient
+        from main import app
+        import json
+
+        client = TestClient(app)
+        payload = {
+            "ref": "refs/heads/feature-x",
+            "after": "abc456def",
+            "repository": {"full_name": "owner/repo", "default_branch": "main"},
+            "installation": {"id": 123},
+        }
+        with patch("reviewer.process_push_indexing") as mock_index:
+            response = client.post(
+                "/webhook",
+                headers={"X-GitHub-Event": "push", "Content-Type": "application/json"},
+                content=json.dumps(payload),
+            )
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json(), {"status": "ignored"})
+            mock_index.assert_not_called()
 
 
 if __name__ == "__main__":

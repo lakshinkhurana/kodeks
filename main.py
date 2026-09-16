@@ -6,7 +6,7 @@ import os
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Request
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import FileResponse
 
 from reviewer import process_pull_request_review
 
@@ -15,11 +15,10 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
-templates = Jinja2Templates(directory="templates")
 
 @app.get("/")
-async def index(request: Request):
-    return templates.TemplateResponse(request=request, name="index.html")
+async def index():
+    return FileResponse("templates/index.html")
 
 
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:
@@ -41,7 +40,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
         return {"status": "ignored"}
 
     event = request.headers.get("X-GitHub-Event")
-    if event != "pull_request":
+    if event not in {"pull_request", "push"}:
         logger.info("Ignoring GitHub event: %s", event)
         return {"status": "ignored"}
 
@@ -49,6 +48,21 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
         payload = json.loads(body)
     except json.JSONDecodeError:
         logger.warning("Webhook body was not valid JSON")
+        return {"status": "ignored"}
+
+    if event == "push":
+        ref = payload.get("ref", "")
+        default_branch = (payload.get("repository") or {}).get("default_branch", "main")
+        if ref == f"refs/heads/{default_branch}":
+            full_name = (payload.get("repository") or {}).get("full_name")
+            after_sha = payload.get("after")
+            installation_id = (payload.get("installation") or {}).get("id")
+            if installation_id and full_name and after_sha and "/" in full_name:
+                owner, repo = full_name.split("/", 1)
+                from reviewer import process_push_indexing
+                background_tasks.add_task(process_push_indexing, installation_id, owner, repo, after_sha)
+                logger.info("Accepted push on %s for %s @ %s", default_branch, full_name, after_sha[:7])
+                return {"status": "accepted"}
         return {"status": "ignored"}
 
     action = payload.get("action")
@@ -61,14 +75,14 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
     pull_request = payload.get("pull_request") or {}
     pr_number = pull_request.get("number")
     head_sha = (pull_request.get("head") or {}).get("sha")
+    base_ref = (pull_request.get("base") or {}).get("ref", "main")
     if not all((installation_id, full_name, pr_number, head_sha)) or "/" not in full_name:
         logger.warning("Webhook is missing required pull-request metadata")
         return {"status": "ignored"}
 
     owner, repo = full_name.split("/", 1)
     background_tasks.add_task(
-        process_pull_request_review, installation_id, owner, repo, pr_number, head_sha
+        process_pull_request_review, installation_id, owner, repo, pr_number, head_sha, base_ref
     )
     logger.info("Accepted %s event for %s PR #%s", action, full_name, pr_number)
     return {"status": "accepted"}
-    #hello

@@ -16,7 +16,7 @@ class GraphTests(unittest.TestCase):
         class Response:
             def __init__(self, status, data=None): self.status_code, self.data, self.headers = status, data, {"Retry-After": "0"}
             def raise_for_status(self):
-                if self.status_code >= 400: raise __import__("requests").HTTPError()
+                if self.status_code >= 400: raise __import__("httpx").HTTPError("error")
             def json(self): return self.data
         replies = [Response(429), Response(200, {"candidates": [{"content": {"parts": [{"text": json.dumps({"app.work": "Does work."})}]}}]})]
         with patch("arch.graph.URL", "https://example.invalid"), patch("arch.graph.API_KEY", "key"):
