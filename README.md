@@ -1,18 +1,18 @@
-# Codin-Cool
+# KODEKS
 
-> **Context-Aware, Autonomous AI Code Review Engine for GitHub**
+> **Context-Aware, Reconstructive Code Review Engine for GitHub**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Codin-Cool** is an event-driven GitHub App that conducts context-aware, automated code reviews on pull requests. Unlike traditional AI review tools that evaluate code diffs in isolation, Codin-Cool combines **AST-based static code analysis** with **large language models (Google Gemini)** to provide architecturally grounded feedback, automated inline GitHub comments, and maintainer notification digests.
+**KODEKS** is an event-driven GitHub App that conducts context-aware, automated code reviews on pull requests. Unlike traditional AI review tools that evaluate code diffs in isolation, KODEKS combines **AST-based static code analysis** with **large language models (Google Gemini)** to provide architecturally grounded feedback, automated inline GitHub comments, and maintainer notification digests.
 
 ---
 
 ## System Architecture & Pipeline
 
-Codin-Cool operates on an asynchronous, event-driven pipeline designed for sub-second webhook ingestion, resilient background execution, and strict hallucination filtering.
+KODEKS operates on an asynchronous, event-driven pipeline designed for sub-second webhook ingestion, resilient background execution, and strict hallucination filtering.
 
 ```mermaid
 flowchart TD
@@ -58,7 +58,7 @@ flowchart TD
 * **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
 
 ### 2. Static Analysis & Source of Truth (SOT)
-Generic AI reviewers hallucinate architectural impact because they only see the diff chunk. Codin-Cool features an **AST-driven Source of Truth (SOT) engine** (`arch/sot/`):
+Generic AI reviewers hallucinate architectural impact because they only see the diff chunk. KODEKS features an **AST-driven Source of Truth (SOT) engine** (`arch/sot/`):
 * **Deterministic AST Indexing:** Parses repository source code with Python's native `ast` module to identify functions, methods, classes, type signatures, and docstrings.
 * **Call Graph Resolution:** Traces inter-procedural function dependencies and call sites across modules.
 * **Topological Region Clustering:** Clusters interrelated modules into dependency regions and tracks external upstream callers.
@@ -69,7 +69,7 @@ Generic AI reviewers hallucinate architectural impact because they only see the 
 * **Structured JSON Output:** Demands machine-readable JSON responses specifying exact filenames, target lines, and actionable commentary.
 
 ### 4. Hallucination Guardrails & Diff Line Mapping
-* **Line Validation (`core/diff_parser.py`):** LLMs frequently suggest comments on unchanged or non-existent lines. Codin-Cool inspects the unified diff and cross-checks every candidate comment against the physically added/modified lines on the `RIGHT` side of the diff hunk.
+* **Line Validation (`core/diff_parser.py`):** LLMs frequently suggest comments on unchanged or non-existent lines. KODEKS inspects the unified diff and cross-checks every candidate comment against the physically added/modified lines on the `RIGHT` side of the diff hunk.
 * **Automatic Discard:** Any comment addressing unchanged lines, deleted lines, or incorrect files is discarded prior to submission.
 
 ### 5. Multi-Channel Feedback Delivery

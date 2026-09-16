@@ -1,7 +1,7 @@
 {
-  "name": "codin-cool-frontend",
+  "name": "kodeks-frontend",
   "version": "1.0.0",
-  "description": "Frontend for Codin-Cool AI Code Review",
+  "description": "Frontend for KODEKS Reconstructive Code Review Engine",
   "type": "module",
   "scripts": {
     "dev": "vite",

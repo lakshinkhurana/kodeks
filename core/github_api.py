@@ -34,7 +34,7 @@ def create_pr_review(
     pr_number: int,
     head_sha: str,
     comments: list[dict[str, object]],
-    body: str = "Codin-Cool automated review",
+    body: str = "Kodeks automated review",
     event: str = "COMMENT",
 ) -> dict | None:
     if not comments and not body:

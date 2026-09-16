@@ -285,13 +285,13 @@ def sendRequest(
     if not result.success:
         create_pr_review(
             token, owner, repo, pr_number, head_sha, [],
-            body=f"⚠️ **Codin-Cool Review Incomplete:** {result.error}"
+            body=f"⚠️ **Kodeks Review Incomplete:** {result.error}"
         )
         return result
 
     valid_comments, general_findings = partition_review_comments(result.comments, diff)
 
-    body = "### Codin-Cool Automated Review\n\n"
+    body = "### Kodeks Automated Review\n\n"
     if general_findings:
         body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
     if not valid_comments and not general_findings:

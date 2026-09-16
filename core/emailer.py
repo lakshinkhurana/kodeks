@@ -29,13 +29,13 @@ def send_review_email(recipient: str | None, repository: str, pr_number: int, co
     if not host or not sender:
         logger.warning("Email not sent: SMTP_HOST and SMTP_FROM are required")
         return False
-    lines = [f"Codin-Cool found {len(comments)} recommendation(s) in {repository} PR #{pr_number}.", ""]
+    lines = [f"Kodeks found {len(comments)} recommendation(s) in {repository} PR #{pr_number}.", ""]
     for comment in comments:
         lines.extend([f"{comment['path']}:{comment['line']}", str(comment['body']), ""])
     if review_url:
         lines.extend(["Review on GitHub:", review_url])
     message = EmailMessage()
-    message["Subject"] = f"Codin-Cool recommendations: {repository} PR #{pr_number}"
+    message["Subject"] = f"Kodeks recommendations: {repository} PR #{pr_number}"
     message["From"], message["To"] = sender, recipient
     message.set_content("\n".join(lines))
     try:
