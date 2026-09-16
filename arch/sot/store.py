@@ -1,126 +1,80 @@
-"""NoSQL-oriented Source of Truth store."""
+"""NoSQL Source of Truth store backed by MongoDB / Document Collections."""
 from __future__ import annotations
 
 from dataclasses import asdict, fields
-import json
 import logging
-import os
 from pathlib import Path
+from typing import Any
 
+from arch.sot.db import get_db
 from arch.sot.models import DependencyEdge, DependencyRegion, KnowledgeHypothesis, Provenance, SymbolFact
 
 logger = logging.getLogger(__name__)
 
+_SYM_FIELDS = {f.name for f in fields(SymbolFact)}
+_EDGE_FIELDS = {f.name for f in fields(DependencyEdge)}
+_REG_FIELDS = {f.name for f in fields(DependencyRegion)}
+_HYP_FIELDS = {f.name for f in fields(KnowledgeHypothesis)}
+
+
+def _doc_to_symbol(doc: dict[str, Any]) -> SymbolFact:
+    data = {k: v for k, v in doc.items() if k in _SYM_FIELDS}
+    prov = data.get("provenance")
+    if isinstance(prov, dict):
+        data["provenance"] = Provenance(**prov)
+    elif not isinstance(prov, Provenance):
+        data["provenance"] = Provenance(source="ast", verified=True)
+    return SymbolFact(**data)
+
+
+def _doc_to_edge(doc: dict[str, Any]) -> DependencyEdge:
+    data = {k: v for k, v in doc.items() if k in _EDGE_FIELDS}
+    return DependencyEdge(**data)
+
+
+def _doc_to_region(doc: dict[str, Any]) -> DependencyRegion:
+    data = {k: v for k, v in doc.items() if k in _REG_FIELDS}
+    return DependencyRegion(**data)
+
+
+def _doc_to_hypothesis(doc: dict[str, Any]) -> KnowledgeHypothesis:
+    data = {k: v for k, v in doc.items() if k in _HYP_FIELDS}
+    prov = data.get("provenance")
+    if isinstance(prov, dict):
+        data["provenance"] = Provenance(**prov)
+    elif not isinstance(prov, Provenance):
+        data["provenance"] = Provenance(source="model", verified=False)
+    return KnowledgeHypothesis(**data)
+
 
 class SourceOfTruthStore:
-    """Document store for repository AST facts, dependency regions, and candidate hypotheses."""
+    """Document store for repository AST facts, dependency regions, and candidate hypotheses.
+    
+    Uses MongoDB collections (repositories, symbols, edges, regions, hypotheses) as the
+    authoritative source of truth. No local JSON persistence is used.
+    """
 
-    def __init__(self, storage_path: str | Path | None = None, repository: str | None = None):
-        self.storage_path = Path(storage_path) if storage_path else None
+    def __init__(
+        self,
+        storage_path: str | Path | None = None,
+        repository: str | None = None,
+        db: Any = None,
+    ):
         self.repository = repository
-        self._commit_shas: dict[str, str] = {}
-        self._symbols: dict[str, dict[str, SymbolFact]] = {}
-        self._edges: dict[str, list[DependencyEdge]] = {}
-        self._regions: dict[str, dict[str, DependencyRegion]] = {}
-        self._hypotheses: dict[str, dict[str, KnowledgeHypothesis]] = {}
-        self._load()
+        self.storage_path = Path(storage_path) if storage_path else None
+        self.db = db if db is not None else get_db()
+        # storage_path is deprecated and retained only for backward-compatible call signatures
 
     def set_commit_sha(self, repository: str, commit_sha: str) -> None:
-        self._commit_shas[repository] = commit_sha
-        self._persist()
+        self.db.repositories.replace_one(
+            {"_id": repository},
+            {"_id": repository, "repository": repository, "commit_sha": commit_sha},
+            upsert=True,
+        )
 
     def get_commit_sha(self, repository: str) -> str | None:
-        return self._commit_shas.get(repository)
-
-    def _load(self) -> None:
-        if not self.storage_path or not self.storage_path.exists():
-            return
-        try:
-            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
-            sym_fields = {f.name for f in fields(SymbolFact)}
-            edge_fields = {f.name for f in fields(DependencyEdge)}
-            reg_fields = {f.name for f in fields(DependencyRegion)}
-            hyp_fields = {f.name for f in fields(KnowledgeHypothesis)}
-
-            if "repository" in raw and isinstance(raw.get("symbols"), dict):
-                repo = raw["repository"]
-                self.repository = repo
-                if "commit_sha" in raw:
-                    self._commit_shas[repo] = raw["commit_sha"]
-
-                self._symbols[repo] = {
-                    k: SymbolFact(**{k2: v2 for k2, v2 in {**v, "provenance": Provenance(**v["provenance"]) if isinstance(v.get("provenance"), dict) else Provenance(source="ast")}.items() if k2 in sym_fields})
-                    for k, v in raw.get("symbols", {}).items()
-                }
-                self._edges[repo] = [
-                    DependencyEdge(**{k: v for k, v in e.items() if k in edge_fields})
-                    for e in raw.get("edges", [])
-                ]
-                self._regions[repo] = {
-                    k: DependencyRegion(**{k2: v2 for k2, v2 in v.items() if k2 in reg_fields})
-                    for k, v in raw.get("regions", {}).items()
-                }
-                self._hypotheses[repo] = {
-                    k: KnowledgeHypothesis(**{k2: v2 for k2, v2 in {**v, "provenance": Provenance(**v["provenance"]) if isinstance(v.get("provenance"), dict) else Provenance(source="model", verified=False)}.items() if k2 in hyp_fields})
-                    for k, v in raw.get("hypotheses", {}).items()
-                }
-            else:
-                for repo, syms in raw.get("symbols", {}).items():
-                    self._symbols[repo] = {
-                        k: SymbolFact(**{k2: v2 for k2, v2 in {**v, "provenance": Provenance(**v["provenance"]) if isinstance(v.get("provenance"), dict) else Provenance(source="ast")}.items() if k2 in sym_fields})
-                        for k, v in syms.items()
-                    }
-                for repo, edges in raw.get("edges", {}).items():
-                    self._edges[repo] = [DependencyEdge(**{k: v for k, v in e.items() if k in edge_fields}) for e in edges]
-                for repo, regs in raw.get("regions", {}).items():
-                    self._regions[repo] = {k: DependencyRegion(**{k2: v2 for k2, v2 in v.items() if k2 in reg_fields}) for k, v in regs.items()}
-                for repo, hyps in raw.get("hypotheses", {}).items():
-                    self._hypotheses[repo] = {
-                        k: KnowledgeHypothesis(**{k2: v2 for k2, v2 in {**v, "provenance": Provenance(**v["provenance"]) if isinstance(v.get("provenance"), dict) else Provenance(source="model", verified=False)}.items() if k2 in hyp_fields})
-                        for k, v in hyps.items()
-                    }
-        except Exception as exc:
-            logger.warning("Failed to load SoT: %s", exc)
-
-    def _persist(self) -> None:
-        if not self.storage_path:
-            return
-        try:
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            target_repo = self.repository or (next(iter(self._symbols.keys())) if len(self._symbols) == 1 else None)
-            if target_repo and (len(self._symbols) <= 1):
-                syms = self._symbols.get(target_repo, {})
-                edges = self._edges.get(target_repo, [])
-                regs = self._regions.get(target_repo, {})
-                hyps = self._hypotheses.get(target_repo, {})
-
-                commit_sha = self._commit_shas.get(target_repo)
-                if not commit_sha and edges:
-                    commit_sha = edges[0].commit_sha
-                if not commit_sha and regs:
-                    commit_sha = next(iter(regs.values())).version_sha
-                if not commit_sha:
-                    commit_sha = "HEAD"
-
-                data = {
-                    "repository": target_repo,
-                    "commit_sha": commit_sha,
-                    "symbols": {k: asdict(v) for k, v in syms.items()},
-                    "edges": [asdict(e) for e in edges],
-                    "regions": {k: asdict(v) for k, v in regs.items()},
-                }
-                if hyps:
-                    data["hypotheses"] = {k: asdict(v) for k, v in hyps.items()}
-            else:
-                data = {
-                    "symbols": {r: {k: asdict(v) for k, v in syms.items()} for r, syms in self._symbols.items()},
-                    "edges": {r: [asdict(e) for e in edges] for r, edges in self._edges.items()},
-                    "regions": {r: {k: asdict(v) for k, v in regs.items()} for r, regs in self._regions.items()},
-                    "hypotheses": {r: {k: asdict(v) for k, v in hyps.items()} for r, hyps in self._hypotheses.items()},
-                }
-            self.storage_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as exc:
-            logger.warning("Failed to persist SoT: %s", exc)
+        doc = self.db.repositories.find_one({"_id": repository})
+        return doc.get("commit_sha") if doc else None
 
     def replace_snapshot(
         self,
@@ -131,80 +85,129 @@ class SourceOfTruthStore:
         regions: list[DependencyRegion],
     ) -> None:
         """Atomic snapshot swap: cleanly replaces stale symbols, edges, and regions for repository."""
-        self._commit_shas[repository] = commit_sha
-        self._symbols[repository] = {s.id: s for s in symbols}
-        self._edges[repository] = edges
-        self._regions[repository] = {r.id: r for r in regions}
-        self._persist()
+        self.set_commit_sha(repository, commit_sha)
+        self.db.symbols.delete_many({"repository": repository})
+        self.db.edges.delete_many({"repository": repository})
+        self.db.regions.delete_many({"repository": repository})
+
+        if symbols:
+            self.save_symbols(symbols)
+        if edges:
+            self.save_edges(edges)
+        if regions:
+            self.save_regions(regions)
 
     def save_symbols(self, symbols: list[SymbolFact]) -> None:
         for s in symbols:
-            self._symbols.setdefault(s.repository, {})[s.id] = s
-        self._persist()
+            doc_id = f"{s.repository}:{s.id}"
+            doc = {**asdict(s), "_id": doc_id}
+            self.db.symbols.replace_one({"_id": doc_id}, doc, upsert=True)
 
     def get_symbols(self, repository: str, files: list[str] | None = None) -> list[SymbolFact]:
-        syms = list(self._symbols.get(repository, {}).values())
+        docs = list(self.db.symbols.find({"repository": repository}))
+        syms = [_doc_to_symbol(d) for d in docs]
         if not files:
             return syms
         norm = {Path(f).as_posix() for f in files}
-        return [s for s in syms if Path(s.file).as_posix() in norm or (s.rel_file and Path(s.rel_file).as_posix() in norm)]
+        return [
+            s for s in syms
+            if Path(s.file).as_posix() in norm or (s.rel_file and Path(s.rel_file).as_posix() in norm)
+        ]
 
     def get_symbol(self, repository: str, symbol_id: str) -> SymbolFact | None:
-        return self._symbols.get(repository, {}).get(symbol_id)
+        doc_id = f"{repository}:{symbol_id}"
+        doc = self.db.symbols.find_one({"_id": doc_id})
+        if not doc:
+            doc = self.db.symbols.find_one({"repository": repository, "id": symbol_id})
+        return _doc_to_symbol(doc) if doc else None
 
     def find_symbols_by_name(self, repository: str, name: str) -> list[SymbolFact]:
-        return [s for s in self._symbols.get(repository, {}).values() if s.name == name or s.qualname.endswith(f".{name}")]
+        docs = self.db.symbols.find({"repository": repository})
+        results = []
+        for d in docs:
+            sym_name = d.get("name", "")
+            qualname = d.get("qualname", "")
+            if sym_name == name or qualname.endswith(f".{name}"):
+                results.append(_doc_to_symbol(d))
+        return results
 
     def get_callers_for_symbol(self, repository: str, symbol_id: str) -> list[DependencyEdge]:
         short_name = symbol_id.split(".")[-1]
-        return [
-            e for e in self._edges.get(repository, [])
-            if e.to_symbol == symbol_id or e.to_symbol.endswith(f".{symbol_id}") or e.to_symbol.endswith(f".{short_name}")
-        ]
+        docs = self.db.edges.find({"repository": repository})
+        results = []
+        for d in docs:
+            to_sym = d.get("to_symbol", "")
+            if to_sym == symbol_id or to_sym.endswith(f".{symbol_id}") or to_sym.endswith(f".{short_name}"):
+                results.append(_doc_to_edge(d))
+        return results
 
     def save_edges(self, edges: list[DependencyEdge]) -> None:
         for e in edges:
-            curr = self._edges.setdefault(e.repository, [])
-            self._edges[e.repository] = [x for x in curr if x.id != e.id] + [e]
-        self._persist()
+            doc_id = e.id if e.id.startswith(f"{e.repository}:") else f"{e.repository}:{e.id}"
+            doc = {**asdict(e), "_id": doc_id}
+            self.db.edges.replace_one({"_id": doc_id}, doc, upsert=True)
 
     def get_edges(self, repository: str, commit_sha: str | None = None) -> list[DependencyEdge]:
-        edges = self._edges.get(repository, [])
-        return [e for e in edges if not commit_sha or commit_sha == "HEAD" or e.commit_sha in (commit_sha, "HEAD")]
+        query: dict[str, Any] = {"repository": repository}
+        docs = self.db.edges.find(query)
+        edges = [_doc_to_edge(d) for d in docs]
+        return [
+            e for e in edges
+            if not commit_sha or commit_sha == "HEAD" or e.commit_sha in (commit_sha, "HEAD")
+        ]
 
     def save_regions(self, regions: list[DependencyRegion]) -> None:
         for r in regions:
-            self._regions.setdefault(r.repository, {})[r.id] = r
-        self._persist()
+            doc_id = r.id if r.id.startswith(f"{r.repository}:") else f"{r.repository}:{r.id}"
+            doc = {**asdict(r), "_id": doc_id}
+            self.db.regions.replace_one({"_id": doc_id}, doc, upsert=True)
 
     def get_regions(self, repository: str, version_sha: str | None = None) -> list[DependencyRegion]:
-        regs = list(self._regions.get(repository, {}).values())
-        return [r for r in regs if not version_sha or version_sha == "HEAD" or r.version_sha in (version_sha, "HEAD")]
+        query: dict[str, Any] = {"repository": repository}
+        docs = self.db.regions.find(query)
+        regs = [_doc_to_region(d) for d in docs]
+        return [
+            r for r in regs
+            if not version_sha or version_sha == "HEAD" or r.version_sha in (version_sha, "HEAD")
+        ]
 
-    def get_impacted_regions(self, repository: str, changed_files: list[str], version_sha: str | None = None) -> list[DependencyRegion]:
+    def get_impacted_regions(
+        self,
+        repository: str,
+        changed_files: list[str],
+        version_sha: str | None = None,
+    ) -> list[DependencyRegion]:
         regions = self.get_regions(repository, version_sha)
         changed_symbols = {s.id for s in self.get_symbols(repository, changed_files)}
-        return [r for r in regions if any(s in changed_symbols for s in r.member_symbols) or any(any(m in f.replace("/", ".") for m in r.root_modules) for f in changed_files)]
+        return [
+            r for r in regions
+            if any(s in changed_symbols for s in r.member_symbols)
+            or any(any(m in f.replace("/", ".") for m in r.root_modules) for f in changed_files)
+        ]
 
     def save_hypothesis(self, hypothesis: KnowledgeHypothesis) -> None:
-        self._hypotheses.setdefault(hypothesis.repository, {})[hypothesis.id] = hypothesis
-        self._persist()
+        doc_id = (
+            hypothesis.id
+            if hypothesis.id.startswith(f"{hypothesis.repository}:")
+            else f"{hypothesis.repository}:{hypothesis.id}"
+        )
+        doc = {**asdict(hypothesis), "_id": doc_id}
+        self.db.hypotheses.replace_one({"_id": doc_id}, doc, upsert=True)
 
     def get_hypotheses(self, repository: str, verified_only: bool = False) -> list[KnowledgeHypothesis]:
-        hyps = list(self._hypotheses.get(repository, {}).values())
-        return [h for h in hyps if h.provenance.verified] if verified_only else hyps
+        query: dict[str, Any] = {"repository": repository}
+        if verified_only:
+            query["provenance.verified"] = True
+        docs = self.db.hypotheses.find(query)
+        return [_doc_to_hypothesis(d) for d in docs]
 
 
 def get_repo_storage_path(repository: str, base_dir: str | Path = "data/repos") -> Path:
+    """Deprecated path helper retained for backward compatibility."""
     safe_name = repository.replace("/", "_").replace(":", "_")
     return Path(base_dir) / safe_name / "sot.json"
 
 
 def get_default_store(repository: str | None = None) -> SourceOfTruthStore:
-    env_path = os.getenv("SOT_STORAGE_PATH")
-    if env_path:
-        return SourceOfTruthStore(storage_path=env_path, repository=repository)
-    if repository:
-        return SourceOfTruthStore(storage_path=get_repo_storage_path(repository), repository=repository)
-    return SourceOfTruthStore(storage_path="data/repos/default/sot.json")
-
+    """Return SourceOfTruthStore connected to the authoritative NoSQL database."""
+    return SourceOfTruthStore(repository=repository)

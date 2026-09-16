@@ -129,12 +129,24 @@ def index_repository(
 
     target_store.replace_snapshot(repository, commit_sha, symbol_facts, edges, regions)
 
+    from arch.sot.verifier import record_candidate_hypothesis
+    if symbol_facts:
+        record_candidate_hypothesis(
+            repository=repository,
+            rule_statement=f"Repository {repository} organizes {len(symbol_facts)} symbols across {len(regions)} architectural regions.",
+            category="architecture",
+            evidence_files=[s.rel_file for s in symbol_facts[:5] if s.rel_file],
+            commit_sha=commit_sha,
+            store=target_store,
+        )
+
     return {
         "repository": repository,
         "files_scanned": len(files),
         "symbols_count": len(symbol_facts),
         "edges_count": len(edges),
         "regions_count": len(regions),
+        "hypotheses_count": len(target_store.get_hypotheses(repository)),
         "commit_sha": commit_sha,
         "storage_path": str(target_store.storage_path) if target_store.storage_path else None,
     }
@@ -171,3 +183,17 @@ def index_remote_repository_tarball(
 
         extracted_root = next(tmp_path.iterdir())
         return index_repository(extracted_root, repository, commit_sha=commit_sha, store=store)
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Deterministic AST repository indexer for the Source of Truth")
+    parser.add_argument("root_dir", help="Path to repository root directory")
+    parser.add_argument("repository", help="Repository identifier (e.g. owner/repo)")
+    parser.add_argument("--commit-sha", default="HEAD", help="Git commit SHA (default: HEAD)")
+    args = parser.parse_args()
+
+    result = index_repository(args.root_dir, args.repository, commit_sha=args.commit_sha)
+    print(json.dumps(result, indent=2))

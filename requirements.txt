@@ -3,3 +3,5 @@ uvicorn[standard]
 PyJWT[crypto]
 httpx
 python-dotenv
+pymongo>=4.0.0
+mongomock>=4.0.0

@@ -77,11 +77,10 @@ def record_candidate_hypothesis(
     store: SourceOfTruthStore | None = None,
 ) -> KnowledgeHypothesis | None:
     """Records a model-generated hypothesis as UNVERIFIED to avoid corrupting ground truth."""
-    if not store or not rule_statement.strip():
-        return None
-
+    import hashlib
     from arch.sot.models import KnowledgeHypothesis, Provenance
-    hyp_id = f"{repository}:hypothesis:{abs(hash(rule_statement))}"
+    stmt_hash = hashlib.sha256(rule_statement.strip().encode("utf-8")).hexdigest()[:16]
+    hyp_id = f"{repository}:hypothesis:{stmt_hash}"
     hypothesis = KnowledgeHypothesis(
         id=hyp_id,
         repository=repository,

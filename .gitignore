@@ -22,7 +22,13 @@ model-context/*
 docs/note.md
 docs/improvements.md
 
+# Runtime data
+data/repos/
+
 #tests
-tests/
+tests/*
+!tests/*.py
+!tests/fixtures_graph/
 *.json
 docker.env
+

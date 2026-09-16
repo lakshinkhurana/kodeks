@@ -1,0 +1,162 @@
+"""Tests for the simplified NoSQL Source of Truth."""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from arch.sot import (
+    DependencyEdge,
+    DependencyRegion,
+    Provenance,
+    SourceOfTruthStore,
+    SymbolFact,
+    build_sot_context_prompt,
+    index_repository,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures_graph"
+
+
+class SourceOfTruthTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "sot.json"
+        self.repo = "owner/repo"
+        self.store = SourceOfTruthStore(storage_path=self.db_path)
+        self.store.db.repositories.delete_many({"repository": self.repo})
+        self.store.db.repositories.delete_many({"_id": self.repo})
+        self.store.db.symbols.delete_many({"repository": self.repo})
+        self.store.db.edges.delete_many({"repository": self.repo})
+        self.store.db.regions.delete_many({"repository": self.repo})
+        self.store.db.hypotheses.delete_many({"repository": self.repo})
+
+    def tearDown(self):
+        self.store.db.repositories.delete_many({"repository": self.repo})
+        self.store.db.repositories.delete_many({"_id": self.repo})
+        self.store.db.symbols.delete_many({"repository": self.repo})
+        self.store.db.edges.delete_many({"repository": self.repo})
+        self.store.db.regions.delete_many({"repository": self.repo})
+        self.store.db.hypotheses.delete_many({"repository": self.repo})
+        self.tmp_dir.cleanup()
+
+    def test_symbol_facts_and_provenance(self):
+        fact = SymbolFact(
+            id="core.auth.login",
+            repository=self.repo,
+            module="core.auth",
+            name="login",
+            qualname="login",
+            file="/path/to/auth.py",
+            rel_file="core/auth.py",
+            start_line=10,
+            end_line=25,
+            ast_hash="sha256:abc123",
+            docstring="User login.",
+            parameters=["username: str"],
+            provenance=Provenance(source="ast", commit_sha="c1", verified=True),
+        )
+        self.store.save_symbols([fact])
+
+        fetched = self.store.get_symbol(self.repo, "core.auth.login")
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched.provenance.source, "ast")
+        self.assertTrue(fetched.provenance.verified)
+        self.assertEqual(fetched.ast_hash, "sha256:abc123")
+
+        # Persistence reload test
+        reloaded = SourceOfTruthStore(storage_path=self.db_path)
+        self.assertIsNotNone(reloaded.get_symbol(self.repo, "core.auth.login"))
+
+    def test_repository_indexing_and_regions(self):
+        stats = index_repository(FIXTURES, self.repo, commit_sha="v1.0", store=self.store)
+        self.assertGreater(stats["symbols_count"], 0)
+        self.assertGreater(stats["edges_count"], 0)
+        self.assertGreater(stats["regions_count"], 0)
+
+        sym = self.store.get_symbol(self.repo, "service.helper")
+        self.assertIsNotNone(sym)
+        self.assertTrue(sym.provenance.verified)
+
+        edges = self.store.get_edges(self.repo)
+        edge_pairs = {(e.from_symbol, e.to_symbol) for e in edges}
+        self.assertIn(("service.Worker.run", "service.helper"), edge_pairs)
+
+        regions = self.store.get_regions(self.repo, version_sha="v1.0")
+        self.assertGreater(len(regions), 0)
+
+        prompt_context = build_sot_context_prompt(self.repo, ["helpers.py"], self.store, commit_sha="v1.0")
+        self.assertIn("REPOSITORY ARCHITECTURAL CONTEXT", prompt_context)
+
+        # Enriched with diff
+        diff_sample = "diff --git a/app.py b/app.py\n+ res = helper()\n"
+        prompt_with_diff = build_sot_context_prompt(self.repo, ["helpers.py"], self.store, commit_sha="v1.0", diff=diff_sample)
+        self.assertIn("Existing Callers of Modified Symbols", prompt_with_diff)
+        self.assertIn("External Callee Contracts Invoked in Diff", prompt_with_diff)
+        self.assertIn("helper", prompt_with_diff)
+
+    def test_hypothesis_quarantine_and_provenance(self):
+        from arch.sot import record_candidate_hypothesis
+        hyp = record_candidate_hypothesis(
+            self.repo,
+            rule_statement="Outbound HTTP calls must have explicit timeout.",
+            category="reliability",
+            evidence_files=["core/github_api.py"],
+            commit_sha="v1.0",
+            store=self.store,
+        )
+        self.assertIsNotNone(hyp)
+        self.assertEqual(hyp.provenance.source, "model")
+        self.assertFalse(hyp.provenance.verified)
+
+        # Verified-only query must quarantine this unverified rule
+        self.assertEqual(len(self.store.get_hypotheses(self.repo, verified_only=True)), 0)
+        self.assertEqual(len(self.store.get_hypotheses(self.repo, verified_only=False)), 1)
+
+    def test_single_repo_storage_format(self):
+        from arch.sot.store import get_repo_storage_path
+        expected_path = Path("data/repos/owner_repo/sot.json")
+        self.assertEqual(get_repo_storage_path("owner/repo"), expected_path)
+
+        store = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo)
+        store.set_commit_sha(self.repo, "sha123")
+        self.assertEqual(store.get_commit_sha(self.repo), "sha123")
+
+        # Reload from disk
+        reloaded = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo)
+        self.assertEqual(reloaded.get_commit_sha(self.repo), "sha123")
+
+    def test_reviewer_sot_fallback_and_enrichment(self):
+        from unittest.mock import patch
+        from reviewer import _get_sot_context
+
+        # 1. Base branch SOT exists -> enriches review regardless of feature branch head SHA
+        index_repository(FIXTURES, self.repo, commit_sha="abc1234", store=self.store)
+        context = _get_sot_context(self.repo, ["helpers.py"], "feature_sha_999", sot_store=self.store)
+        self.assertIsNotNone(context)
+        self.assertIn("REPOSITORY ARCHITECTURAL CONTEXT", context)
+
+        # 2. Unindexed repository with no local repo and no token -> returns None safely
+        unindexed_ctx = _get_sot_context("unknown/repo", ["helpers.py"], "sha1", sot_store=self.store)
+        self.assertIsNone(unindexed_ctx)
+
+        # 3. Store exception -> fails open, returns None
+        with patch.object(self.store, "get_commit_sha", side_effect=RuntimeError("disk error")):
+            safe_context = _get_sot_context(self.repo, ["helpers.py"], "abc1234", sot_store=self.store)
+            self.assertIsNone(safe_context)
+
+    def test_replace_snapshot_prunes_stale_symbols(self):
+        # Initial index with symbols
+        index_repository(FIXTURES, self.repo, commit_sha="c1", store=self.store)
+        self.assertGreater(len(self.store.get_symbols(self.repo)), 0)
+
+        # Re-index with empty/pruned symbols replaces completely
+        self.store.replace_snapshot(self.repo, "c2", [], [], [])
+        self.assertEqual(len(self.store.get_symbols(self.repo)), 0)
+        self.assertEqual(len(self.store.get_edges(self.repo)), 0)
+        self.assertEqual(len(self.store.get_regions(self.repo)), 0)
+        self.assertEqual(self.store.get_commit_sha(self.repo), "c2")
+
+
+if __name__ == "__main__":
+    unittest.main()
