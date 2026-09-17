@@ -1,6 +1,7 @@
-# Codin-Cool Architecture Design
+# KODEKS Architecture Design
 
-This document outlines a scalable architecture for the Codin-Cool AI Code Reviewer SaaS, addressing the challenges of handling large pull requests, maintaining responsiveness, and ensuring high code review quality.
+This document outlines a scalable architecture for the KODEKS AI Code Reviewer SaaS, addressing the challenges of handling large pull requests, maintaining responsiveness, and ensuring high code review quality.
+
 
 ## High-Level Architecture
 

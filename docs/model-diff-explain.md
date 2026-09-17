@@ -4,7 +4,7 @@ This document describes the current pull-request review pipeline, the code added
 
 ## What Changed
 
-Codin-Cool now handles the full action path after receiving an eligible GitHub pull-request webhook:
+KODEKS now handles the full action path after receiving an eligible GitHub pull-request webhook:
 
 ```text
 GitHub pull_request webhook
@@ -50,8 +50,9 @@ GITHUB_WEBHOOK_SECRET=the_same_secret_configured_in_github
 `PRIVATE_KEY_PATH` may be absolute or relative to the project root. For Docker, mount the key as a read-only secret and use its container path, for example:
 
 ```dotenv
-PRIVATE_KEY_PATH=/run/secrets/codin-cool.pem
+PRIVATE_KEY_PATH=/run/secrets/kodeks.pem
 ```
+
 
 An inline `PRIVATE_KEY` is supported for legacy local setups, but a PEM file path is preferred. Do not put a raw PEM key in `.env` or `docker.env`; multi-line keys can also produce `python-dotenv` parse warnings.
 
@@ -134,23 +135,20 @@ The local service is available at `http://127.0.0.1:8000/` when started on port 
 Rebuild a fresh image after source changes, then mount the private key rather than placing it in `docker.env`:
 
 ```powershell
-cd C:\Lakshin\projects\codin-cool
-docker rm -f codin-cool-local
-docker build --no-cache -t codin-cool:pr-pipeline .
-docker run --rm --name codin-cool-local -p 8000:8000 --env-file docker.env -v "${PWD}\codin-cool.pem:/run/secrets/codin-cool.pem:ro" codin-cool:pr-pipeline
+cd C:\Lakshin\projects\kodeks
+docker rm -f kodeks-local
+docker build --no-cache -t kodeks:pr-pipeline .
+docker run --rm --name kodeks-local -p 8000:8000 --env-file docker.env -v "${PWD}\kodeks.pem:/run/secrets/kodeks.pem:ro" kodeks:pr-pipeline
 ```
 
 Run ngrok separately:
 
 ```powershell
-<<<<<<< HEAD
 ngrok http 8000 --url https://peridial-inconstantly-debbi.ngrok-free.dev
-=======
-ngrok http --domain=peridial-inconstantly-debbi.ngrok-free.dev 8000
->>>>>>> 1e1222b (edited documentation)
 ```
 
-Do not test with a stale `codin-cool` image. The current pipeline accepts the webhook in `main.py` and obtains the installation token inside `reviewer.py`.
+Do not test with a stale `kodeks` image. The current pipeline accepts the webhook in `main.py` and obtains the installation token inside `reviewer.py`.
+
 
 ## Manual PR Test
 

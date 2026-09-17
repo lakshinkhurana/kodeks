@@ -11,13 +11,22 @@ load_dotenv()
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
-from core.github_api import create_pr_review, fetch_pr_diff
+from core.github_api import create_pr_review, fetch_pr_diff, post_pr_comment
 from core.github_auth import get_installation_token
 
 logger = logging.getLogger(__name__)
 
 API_KEY = os.getenv("AI_AGENT_KEY")
 URL = os.getenv("URL")
+DEFAULT_LLM_TIMEOUT = 120.0  # 2 minutes
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT)))
+
+TIMEOUT_REVIEW_BODY = (
+    "### Kodeks Automated Review\n\n"
+    "We are currently experiencing heavy traffic and your review may be delayed. "
+    "The automated review request timed out while processing this pull request. "
+    "Please re-trigger the review shortly by pushing a new commit or updating the pull request."
+)
 
 
 PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Return [] when clean.
@@ -46,6 +55,8 @@ class ReviewResult:
     comments: list[dict[str, object]] = field(default_factory=list)
     review_url: str | None = None
     email_sent: bool = False
+    timed_out: bool = False
+
 
 
 class LLMResponseError(ValueError):
@@ -93,14 +104,20 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
             f"{URL}?key={API_KEY}",
             headers={"Content-Type": "application/json"},
             json=payload,
-            timeout=30,
+            timeout=LLM_TIMEOUT,
         )
-    except httpx.TimeoutException:
-        logger.exception("LLM request timed out")
-        return ReviewResult(success=False, error="LLM request timed out", retryable=True)
+    except (httpx.TimeoutException, TimeoutError):
+        logger.warning("LLM request timed out after %s seconds", LLM_TIMEOUT)
+        return ReviewResult(
+            success=False,
+            error="LLM request timed out",
+            retryable=True,
+            timed_out=True,
+        )
     except httpx.HTTPError:
         logger.exception("LLM request failed")
         return ReviewResult(success=False, error="LLM request failed", retryable=True)
+
 
     if response.status_code >= 400:
         logger.error("LLM request returned HTTP %s: %s", response.status_code, response.text)
@@ -283,10 +300,26 @@ def sendRequest(
 
     result = _request_llm_review(diff, sot_context=sot_context)
     if not result.success:
-        create_pr_review(
-            token, owner, repo, pr_number, head_sha, [],
-            body=f"⚠️ **Kodeks Review Incomplete:** {result.error}"
-        )
+        if result.timed_out:
+            logger.warning(
+                "LLM review timed out for %s/%s PR #%s; posting heavy traffic delay notice",
+                owner, repo, pr_number,
+            )
+            review = create_pr_review(
+                token, owner, repo, pr_number, head_sha, [],
+                body=TIMEOUT_REVIEW_BODY,
+                event="COMMENT",
+            )
+            if review is None:
+                review = post_pr_comment(token, owner, repo, pr_number, TIMEOUT_REVIEW_BODY)
+            if review and isinstance(review, dict):
+                result.review_url = review.get("html_url")
+        else:
+            create_pr_review(
+                token, owner, repo, pr_number, head_sha, [],
+                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}",
+                event="COMMENT",
+            )
         return result
 
     valid_comments, general_findings = partition_review_comments(result.comments, diff)
@@ -338,7 +371,12 @@ def process_pull_request_review(
         return ReviewResult(success=False, error="GitHub authentication failed")
 
     recipient = resolve_notification_email(installation_id, f"{owner}/{repo}")
-    result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref)
+    try:
+        result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref)
+    except Exception as exc:
+        logger.exception("Unhandled error processing review for %s/%s PR #%s: %s", owner, repo, pr_number, exc)
+        return ReviewResult(success=False, error=f"Unexpected error: {exc}")
+
     if result.success:
         logger.info(
             "Completed review for %s/%s PR #%s with %s comment(s)",
@@ -347,6 +385,12 @@ def process_pull_request_review(
             pr_number,
             len(result.comments),
         )
+    elif result.timed_out:
+        logger.warning(
+            "Review timed out for %s/%s PR #%s: user notified of delay due to heavy traffic",
+            owner, repo, pr_number,
+        )
     else:
         logger.error("Review failed for %s/%s PR #%s: %s", owner, repo, pr_number, result.error)
     return result
+

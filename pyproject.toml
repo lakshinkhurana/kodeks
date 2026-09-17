@@ -1,5 +1,5 @@
 [tool.poetry]
-name = "codin-cool"
+name = "kodeks"
 version = "0.1.0"
 description = "AI-powered code review via GitHub App"
 authors = []

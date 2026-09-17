@@ -64,8 +64,9 @@ Edit `.env` and fill in the required variables:
 # ==========================================
 APP_ID=123456
 # Path to your downloaded GitHub App RSA private key file:
-PRIVATE_KEY_PATH=codin-cool.pem
+PRIVATE_KEY_PATH=kodeks.pem
 # Alternatively, specify literal key string:
+
 # PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
 
 # Webhook secret configured in your GitHub App settings:

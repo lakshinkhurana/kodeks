@@ -1,4 +1,5 @@
-# Frontend Redesign Plan: Codin-Cool
+# Frontend Redesign Plan: KODEKS
+
 
 ## Phase 1: Inspection Results
 
@@ -89,7 +90,8 @@ app/
 
 1. **Navbar** - Logo left, nav center, GitHub CTA right, subtle bottom border
 2. **Hero** - Value prop + interactive product preview (scrollable code review mock)
-3. **Problem** - Two-column: what AI usually sees vs what Codin-Cool sees
+3. **Problem** - Two-column: what AI usually sees vs what KODEKS sees
+
 4. **How It Works** - Horizontal flow diagram: PR → Context → Analysis → Comments
 5. **Architecture** - Visual of function call graph, file relationships
 6. **Review Example** - Realistic GitHub PR comment mock with code diff

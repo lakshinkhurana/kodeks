@@ -101,7 +101,7 @@ Generic AI reviewers hallucinate architectural impact because they only see the 
 ## Directory Structure
 
 ```text
-codin-cool/
+kodeks/
 ├── arch/
 │   ├── graph.py             # AST parsing & static call-graph builder
 │   └── sot/                 # Source of Truth (SOT) engine
@@ -136,8 +136,8 @@ codin-cool/
 ### 2. Installation
 ```bash
 # Clone the repository
-git clone https://github.com/lakshinkhurana/codin-cool.git
-cd codin-cool
+git clone https://github.com/lakshinkhurana/kodeks.git
+cd kodeks
 
 # Create and activate virtual environment
 python3 -m venv venv

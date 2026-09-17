@@ -148,7 +148,7 @@ Use a decoupled asynchronous worker queue (or FastAPI `BackgroundTasks` backed b
 
 ## 4. Solving Problem 2A: Event Lifecycle & Tracking Changes Over Time
 
-Extend [`main.py`](file:///home/lakshin/code/codin-cool/main.py) to listen to repository lifecycle events:
+Extend [`main.py`](file:///home/lakshin/code/kodeks/main.py) to listen to repository lifecycle events:
 
 ### A. Event Matrix
 | GitHub Event | Action / Condition | Triggered Action |
@@ -223,11 +223,11 @@ To prevent breaking knowledge hypotheses and audit trails when functions are ren
 ## 6. Implementation Phasing & Next Steps
 
 ### Phase 1: Clean Snapshot & Base-Branch Querying (Quick Win)
-- Update [`reviewer.py:L179`](file:///home/lakshin/code/codin-cool/reviewer.py#L179) to query the base branch SOT instead of demanding `stored_sha == pr_head_sha`.
-- Update [`arch/sot/store.py`](file:///home/lakshin/code/codin-cool/arch/sot/store.py) to support atomic snapshot replacement when indexing a new commit for a repository.
+- Update [`reviewer.py:L179`](file:///home/lakshin/code/kodeks/reviewer.py#L179) to query the base branch SOT instead of demanding `stored_sha == pr_head_sha`.
+- Update [`arch/sot/store.py`](file:///home/lakshin/code/kodeks/arch/sot/store.py) to support atomic snapshot replacement when indexing a new commit for a repository.
 
 ### Phase 2: Push Webhook & Continuous Indexing on Main
-- Add `push` event handling to [`main.py`](file:///home/lakshin/code/codin-cool/main.py).
+- Add `push` event handling to [`main.py`](file:///home/lakshin/code/kodeks/main.py).
 - When a push lands on `main`, re-index local checkout or trigger archive fetch.
 
 ### Phase 3: Ephemeral Archive Pipeline & Installation Listener

@@ -55,3 +55,28 @@ def create_pr_review(
     except httpx.HTTPError as exc:
         logger.warning("Unable to publish %s/%s PR #%s review: %s", owner, repo, pr_number, exc)
         return None
+
+
+def post_pr_comment(
+    token: str,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+) -> dict | None:
+    """Post an issue comment directly to the PR discussion."""
+    if not body:
+        return None
+    try:
+        response = httpx.post(
+            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues/{pr_number}/comments",
+            headers=_headers(token),
+            json={"body": body},
+            timeout=30,
+        )
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        return response.json()
+    except httpx.HTTPError as exc:
+        logger.warning("Unable to post comment on %s/%s PR #%s: %s", owner, repo, pr_number, exc)
+        return None

@@ -1,7 +1,7 @@
 # Implementation Plan: NoSQL Repository Source of Truth (SoT) & Self-Iterating Architecture
 
 ## Goal Description
-Build a **NoSQL-backed Repository Source of Truth (SoT)** engine for Codin-Cool that transforms the AI code reviewer from a stateless diff reader into a context-aware, continuously learning repository expert. 
+Build a **NoSQL-backed Repository Source of Truth (SoT)** engine for KODEKS that transforms the AI code reviewer from a stateless diff reader into a context-aware, continuously learning repository expert. 
 
 The system will:
 1. Store deterministic AST code intelligence (symbols, call graphs, import graphs, file boundaries) alongside model-generated semantic metadata (docstrings, architectural contracts, invariants).
@@ -382,7 +382,7 @@ Specific test suites to implement:
    - Invariant synthesis from feedback fixtures.
 
 ### Manual Verification
-1. Run local indexing on the `codin-cool` codebase:
+1. Run local indexing on the `kodeks` codebase:
    ```bash
    python -m arch.sot.indexer --root . --store tinydb --output sot_data.json
    ```

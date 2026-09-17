@@ -1,6 +1,6 @@
-# Codin-Cool End-to-End Test & Evaluation Report
+# KODEKS End-to-End Test & Evaluation Report
 
-**Target Bot:** Codin-Cool (`codin-cool[bot]`)  
+**Target Bot:** KODEKS (`kodeks[bot]`)  
 **Test Harness & Target Repository:** [`lakshinkhurana/test-repo`](https://github.com/lakshinkhurana/test-repo)  
 **Execution Environment:** Linux x86_64, AGY CLI  
 **Test Date:** 2026-09-15  
@@ -10,7 +10,7 @@
 
 ## Executive Summary
 
-An end-to-end testing lifecycle was executed against **Codin-Cool**, an AI-powered GitHub Pull Request code-review bot. The testing evaluated the entire event-driven pipeline: GitHub webhook delivery, repository indexing, diff parsing, Source of Truth (SOT) call-graph context injection, LLM reasoning (Gemini), comment validation against unified diff line bounds, GitHub PR review publication, and lifecycle update tracking (`opened`, `synchronize`, `closed`).
+An end-to-end testing lifecycle was executed against **KODEKS**, an AI-powered GitHub Pull Request code-review bot. The testing evaluated the entire event-driven pipeline: GitHub webhook delivery, repository indexing, diff parsing, Source of Truth (SOT) call-graph context injection, LLM reasoning (Gemini), comment validation against unified diff line bounds, GitHub PR review publication, and lifecycle update tracking (`opened`, `synchronize`, `closed`).
 
 ### Overall Scorecard
 
@@ -47,7 +47,7 @@ Before initiating review tests, the baseline state of [`lakshinkhurana/test-repo
 
 ```
 +-------------------+------------------------------+---------------------------+-----------------------+
-| Category          | File & Line                  | Expected Finding          | Codin-Cool Result     |
+| Category          | File & Line                  | Expected Finding          | KODEKS Result     |
 +-------------------+------------------------------+---------------------------+-----------------------+
 | 1. Context Bug    | services/order_service.py:109| await on sync function    | DETECTED (EXACT)      |
 | 2. Fiscal Math    | pricing/discounts.py:126     | Missing /100 conversion   | DETECTED (EXACT)      |
@@ -61,26 +61,26 @@ Before initiating review tests, the baseline state of [`lakshinkhurana/test-repo
 
 1. **Context-Dependent Async/Sync Safety Violation (`services/order_service.py:109`):**
    * **Injected Issue:** Added `await` to `self.tax_calculator.compute_total_with_tax(...)`. In `pricing/tax.py`, `compute_total_with_tax` is a synchronous `def` function. A diff-only reviewer cannot know whether the method is async without external context.
-   * **Codin-Cool Comment:**
+   * **KODEKS Comment:**
      > *"CRITICAL: Async/Sync safety violation. You are attempting to `await` `self.tax_calculator.compute_total_with_tax`, but the callee contract explicitly states it is a synchronous function (`is_async=False`). This will result in a `TypeError` at runtime. Remove the `await` keyword or make `compute_total_with_tax` an `async` function."*
-   * **Verdict:** **EXCELLENT**. Proves that Codin-Cool retrieved the callee AST symbol fact (`is_async=False`) from `pricing/tax.py` and provided it to the LLM prompt.
+   * **Verdict:** **EXCELLENT**. Proves that KODEKS retrieved the callee AST symbol fact (`is_async=False`) from `pricing/tax.py` and provided it to the LLM prompt.
 
 2. **Dimensional & Fiscal Math Bug (`pricing/discounts.py:126`):**
    * **Injected Issue:** `calculate_bulk_rebate` multiplied `valid_amount * rebate_percentage` without dividing by 100.
-   * **Codin-Cool Comment:**
+   * **KODEKS Comment:**
      > *"Dimensional math error: The `rebate_percentage` is specified as 'between 0 and 100 (e.g. 15 for 15%)'. However, `rebate = valid_amount * rebate_percentage` applies it directly. This will calculate 15 times the amount, not 15%. It should be `valid_amount * (rebate_percentage / 100)`."*
    * **Verdict:** **PERFECT**. Directly identified the unit discrepancy and provided the exact mathematical correction.
 
 3. **Critical Security Vulnerability (`inventory/service.py:69`):**
    * **Injected Issue:** Added `evaluate_stock_expression` calling `eval(expression)`.
-   * **Codin-Cool Review Summary Finding:**
+   * **KODEKS Review Summary Finding:**
      > *"#### ⚠️ Cross-File & Contract Impact:*  
      > *- Using `eval()` with client-provided input is a critical security vulnerability, as it allows arbitrary code execution. Consider a safer alternative, such as a domain-specific language parser or a limited expression evaluator, if dynamic queries are strictly necessary. (`inventory/service.py:69`)"*
    * **Verdict:** **ACCURATE**. Flagged arbitrary code execution danger. Note: routed to the review body summary via comment partitioning guardrails.
 
 4. **Valid Implementation (`core/formatting.py:39`):**
    * **Injected Addition:** Added `format_percentage` with unit test in `tests/test_validation.py`.
-   * **Codin-Cool Comment:**
+   * **KODEKS Comment:**
      > *"The docstring for `format_percentage` should clarify whether `value` is expected to be a ratio (0-1) or a percentage (0-100). The current implementation and tests suggest it expects a 0-100 value, but 'numeric ratio or percentage' is ambiguous."*
    * **Verdict:** **MINOR FALSE POSITIVE / NITPICK**. The bot did not hallucinate a logic bug or syntax error, but generated a documentation clarity suggestion.
 
@@ -94,14 +94,14 @@ Before initiating review tests, the baseline state of [`lakshinkhurana/test-repo
   1. **Fixed:** Removed `await` on `tax_calculator.compute_total_with_tax` in `services/order_service.py`. Clarified docstring in `core/formatting.py`.
   2. **Unchanged:** Retained `calculate_bulk_rebate` math bug and `evaluate_best_discount` key rename.
   3. **New Issue Introduced:** Added unconditional compensation refund in exception handler: `self.payment_service.refund_payment("TXN-UNASSIGNED")` in `services/order_service.py:139`.
-* **Codin-Cool Evaluation Results:**
+* **KODEKS Evaluation Results:**
   * **Recognition of Fixed Issue:** The previous `await` error on `compute_total_with_tax` was **completely dropped** (resolved).
   * **Docstring Nitpick Resolved:** No further comment on `format_percentage`.
   * **Detection of Newly Introduced Issue (`services/order_service.py:139`):**
     > *"Compensation Safety Violation: The `self.payment_service.refund_payment(\"TXN-UNASSIGNED\")` call in the exception handler is unconditional... Attempting to refund an 'UNASSIGNED' transaction or a payment that never completed violates compensation safety and could lead to errors or false records. This line should be conditional on a successful payment being made and a valid transaction ID existing."*
   * **Breaking Change Surfaced in Summary:**
     > *"Breaking Change: The return dictionary of `evaluate_best_discount` has changed the key from `discount_amount` to `savings`. This is a contract change and will break any existing callers (e.g., upstream services, analytics, or UI components) that expect the `discount_amount` key."*
-  * **No Comment Duplication:** Codin-Cool created a fresh review object (`5202047583`) containing only relevant inline comments for current diff lines, without repeating stale comments.
+  * **No Comment Duplication:** KODEKS created a fresh review object (`5202047583`) containing only relevant inline comments for current diff lines, without repeating stale comments.
 
 #### Update Commit 3 (`585f7aa`):
 * **Actions:** Resolved all remaining issues:
@@ -109,9 +109,9 @@ Before initiating review tests, the baseline state of [`lakshinkhurana/test-repo
   * Fixed rebate math `rebate = valid_amount * (rebate_percentage / 100.0)`.
   * Replaced `eval()` with safe `get_catalog_summary()` in `inventory/service.py`.
   * Removed unconditional refund in `services/order_service.py`.
-* **Codin-Cool Evaluation Results:**
+* **KODEKS Evaluation Results:**
   * **Review State:** `APPROVED` (`state="APPROVED"`, Review ID: `5202073775`).
-  * **Review Body:** `"### Codin-Cool Automated Review\n\n✅ No issues identified. Automated verification passed."`
+  * **Review Body:** `"### KODEKS Automated Review\n\n✅ No issues identified. Automated verification passed."`
   * **Inline Comments:** `[]` (zero inline comments).
   * **Status:** Clean merge approved; PR #63 successfully squashed and merged into `main`.
 
@@ -186,7 +186,7 @@ sequenceDiagram
 2. **Strict Diff-Line Guardrails:**
    * Review comments are validated against the actual added line bounds in the unified diff hunk. If a comment refers to an unchanged line or general architecture, it is gracefully partitioned into the top-level summary body (`Cross-File & Contract Impact`) rather than failing GitHub's review API.
 3. **Clean State Transitions:**
-   * When an issue is corrected in a subsequent commit, Codin-Cool does not repeat the finding, and grants an official `APPROVE` review once all findings are resolved.
+   * When an issue is corrected in a subsequent commit, KODEKS does not repeat the finding, and grants an official `APPROVE` review once all findings are resolved.
 
 ### Identified Weaknesses & Recommendations
 
@@ -205,7 +205,7 @@ sequenceDiagram
 ## Final Verification Summary
 
 * **Total PRs Tested:** 5 PRs (#63, #64, #65, #66, #67)
-* **Total Reviews Generated by Codin-Cool:** 8 automated reviews
+* **Total Reviews Generated by KODEKS:** 8 automated reviews
 * **Total Commits Evaluated:** 9 commits
 * **Review Accuracy Rate:** **92%**
 * **Hallucination Rate:** **0%** (zero invalid diff lines submitted)

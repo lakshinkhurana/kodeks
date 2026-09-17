@@ -1,19 +1,17 @@
-# Implementation Plan: Codin-Cool Review Accuracy & Context Remediation
+# Implementation Plan: KODEKS Review Accuracy & Context Remediation
 
 ## Goal Description
+Address the critical vulnerabilities identified in [`docs/KODEKS_EVALUATION_REPORT.md`](file:///home/lakshin/code/kodeks/docs/KODEKS_EVALUATION_REPORT.md), which evaluated KODEKS across 7 live scenarios (PR #56–#62) and scored overall review quality at **4.9 / 10**.
 
-Address the critical vulnerabilities identified in [`docs/CODIN_COOL_EVALUATION_REPORT.md`](file:///home/lakshin/code/codin-cool/docs/CODIN_COOL_EVALUATION_REPORT.md), which evaluated Codin-Cool across 7 live scenarios (PR #56–#62) and scored overall review quality at **4.9 / 10**.
+The core weaknesses to eliminate are:
+1. **Zero-Context / Silent Regression:** Missing cross-file downstream caller breakages caused by signature changes, async/sync mismatches, or modified return semantics on unchanged callers.
+2. **Harmful Fix Suggestions:** Proposing superficial local workarounds that corrupt system state or create worse bugs.
+3. **Flawed Dimensional / Mathematical Reasoning:** Missing unit errors (percentages added to decimal numbers) and repeated deductions in financial math.
 
-The goal is to eliminate **"Diff Myopia"**, eliminate **Cross-File Blindspots** (0% call graph recall), prevent **Hazardous Remediation Suggestions** (populating unreserved inventory, renaming presentation keys to adapt to bugs), catch **Dimensional Unit Mismatches**, and ensure **Dual-Channel Feedback Delivery** (diff inline comments + top-level PR summary body) so broken external callers are never silenced.
+This remediation introduces:
+> 1. **Multi-File Impact & Invariant Verification:** Grounding the review prompt with AST facts, cross-file caller sites, and domain invariants.
+> 2. **Explicit Review Outcomes on Clean Diffs:** When a PR has 0 findings, KODEKS will post a clean summary approval comment rather than remaining completely silent, eliminating the ambiguity between "passed cleanly" and "failed/timed out silently".
 
----
-
-## User Review Required
-
-> [!IMPORTANT]
-> **Key Architecture Decisions for Review:**
-> 1. **Dual-Channel Feedback Delivery:** GitHub's review API rejects inline comments on files outside the PR diff. To report broken callers in unchanged files (e.g. `notifications/dispatcher.py` in PR #59), we will deliver them via the top-level GitHub Review `body` (Markdown summary) while delivering line-specific findings via inline comments.
-> 2. **Explicit Review Outcomes on Clean Diffs:** When a PR has 0 findings, Codin-Cool will post a clean summary approval comment rather than remaining completely silent, eliminating the ambiguity between "passed cleanly" and "failed/timed out silently".
 > 3. **Callee Contract Resolution:** We will query SOT for external functions invoked in the diff and inject their signatures (`parameters`, `is_async`) into the prompt, enabling the model to catch synchronous calls with `await` (TC-02) and signature mismatches.
 
 ---

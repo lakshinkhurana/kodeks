@@ -98,9 +98,82 @@ class ReviewerParsingTests(unittest.TestCase):
         )
         mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
 
+    def test_send_request_handles_llm_timeout_gracefully(self):
+        timeout_result = ReviewResult(
+            success=False,
+            error="LLM request timed out",
+            retryable=True,
+            timed_out=True,
+        )
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value=None
+        ), patch(
+            "reviewer._request_llm_review", return_value=timeout_result
+        ), patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://github.com/owner/repo/pull/1#review"}
+        ) as mock_review, patch(
+            "reviewer.send_review_email"
+        ) as mock_email:
+            result = sendRequest("token", "owner", "repo", 1, "sha", "owner@example.com")
+
+        self.assertFalse(result.success)
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.review_url, "https://github.com/owner/repo/pull/1#review")
+        mock_review.assert_called_once()
+        review_kwargs = mock_review.call_args.kwargs
+        self.assertIn("heavy traffic", review_kwargs.get("body", ""))
+        self.assertIn("may be delayed", review_kwargs.get("body", ""))
+        mock_email.assert_not_called()
+
+    def test_send_request_timeout_fallback_to_issue_comment(self):
+        timeout_result = ReviewResult(
+            success=False,
+            error="LLM request timed out",
+            retryable=True,
+            timed_out=True,
+        )
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value=None
+        ), patch(
+            "reviewer._request_llm_review", return_value=timeout_result
+        ), patch(
+            "reviewer.create_pr_review", return_value=None
+        ) as mock_review, patch(
+            "reviewer.post_pr_comment", return_value={"html_url": "https://github.com/owner/repo/issues/1#comment"}
+        ) as mock_comment:
+            result = sendRequest("token", "owner", "repo", 1, "sha")
+
+        self.assertFalse(result.success)
+        self.assertTrue(result.timed_out)
+        mock_review.assert_called_once()
+        mock_comment.assert_called_once()
+        comment_args = mock_comment.call_args
+        self.assertIn("heavy traffic", comment_args[0][4] if len(comment_args[0]) > 4 else comment_args[1].get("body", ""))
+        self.assertEqual(result.review_url, "https://github.com/owner/repo/issues/1#comment")
+
+    def test_request_llm_review_timeout_handling_and_duration(self):
+        import httpx
+        from reviewer import _request_llm_review, LLM_TIMEOUT
+
+        # Verify 2 minutes (120 seconds) default timeout limit
+        self.assertEqual(LLM_TIMEOUT, 120.0)
+
+        with patch.dict(os.environ, {"URL": "https://llm.example.com", "AI_AGENT_KEY": "fake-key"}), patch(
+            "reviewer.URL", "https://llm.example.com"
+        ), patch("reviewer.API_KEY", "fake-key"), patch(
+            "reviewer.httpx.post", side_effect=httpx.TimeoutException("Read timed out")
+        ) as mock_post:
+            res = _request_llm_review("diff content")
+            self.assertFalse(res.success)
+            self.assertTrue(res.timed_out)
+            self.assertTrue(res.retryable)
+            self.assertEqual(res.error, "LLM request timed out")
+            self.assertEqual(mock_post.call_args.kwargs["timeout"], 120.0)
+
 
 class GitHubReviewTests(unittest.TestCase):
     def test_posts_a_submitted_inline_review(self):
+
         class Response:
             status_code = 200
             text = ""
@@ -117,6 +190,25 @@ class GitHubReviewTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(post.call_args.kwargs["json"]["event"], "COMMENT")
         self.assertEqual(post.call_args.kwargs["json"]["comments"][0]["line"], 5)
+
+    def test_posts_issue_comment_directly(self):
+        from core.github_api import post_pr_comment
+
+        class Response:
+            status_code = 201
+            text = ""
+
+            @staticmethod
+            def json():
+                return {"html_url": "https://github.com/owner/repo/issues/1#issuecomment-1"}
+
+        with patch("core.github_api.httpx.post", return_value=Response()) as post:
+            result = post_pr_comment("token", "owner", "repo", 1, "Delay notice")
+
+        self.assertIsNotNone(result)
+        self.assertEqual(post.call_args.kwargs["json"]["body"], "Delay notice")
+        self.assertIn("/issues/1/comments", post.call_args.args[0])
+
 
 
 class EmailTests(unittest.TestCase):
