@@ -1,5 +1,7 @@
+"use client";
+
 import type { FC } from "react";
-import { GITHUB_APP_INSTALL_URL } from "../utils/constants";
+import { GITHUB_APP_INSTALL_URL } from "@/lib/constants";
 
 interface CTASectionProps {
   onOpenSpec?: () => void;

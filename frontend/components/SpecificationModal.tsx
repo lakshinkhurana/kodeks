@@ -1,5 +1,7 @@
+"use client";
+
 import { useEffect, type FC } from "react";
-import { APP_NAME, GITHUB_APP_INSTALL_URL } from "../utils/constants";
+import { APP_NAME, GITHUB_APP_INSTALL_URL } from "@/lib/constants";
 
 interface SpecificationModalProps {
   isOpen: boolean;

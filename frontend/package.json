@@ -4,9 +4,9 @@
   "description": "Frontend for KODEKS Reconstructive Code Review Engine",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview",
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
     "lint": "tsc --noEmit"
   },
   "author": "",
@@ -14,19 +14,19 @@
   "dependencies": {
     "framer-motion": "^13.1.0",
     "lucide-react": "^1.32.0",
+    "next": "14.2.35",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.180.0"
   },
   "devDependencies": {
+    "@types/node": "^20.17.0",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
     "@types/three": "^0.180.0",
-    "@vitejs/plugin-react": "^4.7.0",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.13",
-    "typescript": "^5.9.3",
-    "vite": "^5.4.21"
+    "typescript": "^5.9.3"
   }
 }

@@ -1,5 +1,7 @@
+"use client";
+
 import type { FC } from "react";
-import { GITHUB_REPO_URL } from "../utils/constants";
+import { GITHUB_REPO_URL } from "@/lib/constants";
 
 interface SystemHeaderProps {
   frame: string;

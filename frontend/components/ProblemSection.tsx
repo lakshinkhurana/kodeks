@@ -1,5 +1,5 @@
 import type { FC } from "react";
-import { AstGraphCanvas } from "./AstGraphCanvas";
+import { AstGraphCanvas } from "@/components/AstGraphCanvas";
 
 export const ProblemSection: FC = () => {
   return (

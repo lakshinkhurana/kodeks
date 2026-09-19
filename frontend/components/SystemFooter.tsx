@@ -1,5 +1,7 @@
+"use client";
+
 import type { FC } from "react";
-import { APP_NAME, APP_VERSION, GITHUB_APP_INSTALL_URL } from "../utils/constants";
+import { APP_NAME, APP_VERSION, GITHUB_APP_INSTALL_URL } from "@/lib/constants";
 
 interface SystemFooterProps {
   onOpenSpec?: (section?: string) => void;

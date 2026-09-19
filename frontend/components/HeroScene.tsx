@@ -1,6 +1,8 @@
+"use client";
+
 import type { FC } from "react";
 
-interface HeroSceneProps {
+export interface HeroSceneProps {
   dialecticIndex: string;
   depth: string;
   heroShift: {

@@ -1,3 +1,5 @@
+"use client";
+
 import { useState, type FC, type ReactNode } from "react";
 
 interface ReviewScenario {

@@ -62,11 +62,8 @@
 
 /* Custom technical reticle (pointer: fine only) */
 @media (pointer: fine) and (hover: hover) {
-  body {
-    cursor: crosshair;
-  }
-  a, button, input, [role="button"] {
-    cursor: none;
+  *, *::before, *::after, html, body, a, button, input, select, textarea, [role="button"], .ast-node, .interactive-btn, .interactive-link {
+    cursor: none !important;
   }
   #reticle-container {
     pointer-events: none;
@@ -75,8 +72,16 @@
     left: 0;
     width: 100vw;
     height: 100vh;
-    z-index: 9999;
+    z-index: 99999;
     overflow: hidden;
+  }
+  .reticle-ring-follower {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    will-change: transform;
+    transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   }
   .reticle-core {
     position: absolute;
@@ -86,6 +91,7 @@
     border-radius: 50%;
     transform: translate(-50%, -50%);
     box-shadow: 0 0 8px #d4ff00;
+    will-change: transform;
     transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   }
   .reticle-ring {

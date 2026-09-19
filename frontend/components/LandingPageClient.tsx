@@ -1,19 +1,35 @@
-import { useState, type FC } from "react";
-import { ShaderBackground } from "../components/ShaderBackground";
-import { TechnicalReticle } from "../components/TechnicalReticle";
-import { SystemHeader } from "../components/SystemHeader";
-import { SystemFooter } from "../components/SystemFooter";
-import { HeroScene } from "../components/HeroScene";
-import { ProblemSection } from "../components/ProblemSection";
-import { MethodologySection } from "../components/MethodologySection";
-import { ReviewSection } from "../components/ReviewSection";
-import { ManifestoSection } from "../components/ManifestoSection";
-import { CTASection } from "../components/CTASection";
-import { SpecificationModal } from "../components/SpecificationModal";
-import { useScrollTelemetry } from "../hooks/useScrollTelemetry";
-import { useMissionClock } from "../hooks/useMissionClock";
+"use client";
 
-export const LandingPage: FC = () => {
+import { useState, type FC, type ReactNode } from "react";
+import dynamic from "next/dynamic";
+import { SystemHeader } from "@/components/SystemHeader";
+import { SystemFooter } from "@/components/SystemFooter";
+import { CTASection } from "@/components/CTASection";
+import { SpecificationModal } from "@/components/SpecificationModal";
+import { useScrollTelemetry } from "@/hooks/useScrollTelemetry";
+import { useMissionClock } from "@/hooks/useMissionClock";
+
+// Dynamically import SSR-unsafe WebGL and client-only cursor components
+const ShaderBackground = dynamic(
+  () => import("@/components/ShaderBackground").then((mod) => mod.ShaderBackground),
+  { ssr: false }
+);
+
+const TechnicalReticle = dynamic(
+  () => import("@/components/TechnicalReticle").then((mod) => mod.TechnicalReticle),
+  { ssr: false }
+);
+
+const HeroScene = dynamic(
+  () => import("@/components/HeroScene").then((mod) => mod.HeroScene),
+  { ssr: false }
+);
+
+interface LandingPageClientProps {
+  children?: ReactNode;
+}
+
+export const LandingPageClient: FC<LandingPageClientProps> = ({ children }) => {
   const [isSpecOpen, setIsSpecOpen] = useState(false);
   const telemetry = useScrollTelemetry();
   const clock = useMissionClock();
@@ -55,17 +71,8 @@ export const LandingPage: FC = () => {
             heroShift={telemetry.heroShift}
           />
 
-          {/* Section 2: Cognitive Asymmetry / The Problem */}
-          <ProblemSection />
-
-          {/* Section 3: Dialectical Pipeline / Methodology Triptych */}
-          <MethodologySection />
-
-          {/* Section 4: Surgical PR Specification */}
-          <ReviewSection />
-
-          {/* Section 5: Philosophical Requisite / Manifesto */}
-          <ManifestoSection />
+          {/* Composed Sections (Server & Client Components) */}
+          {children}
 
           {/* Section 6: Closing CTA Section */}
           <CTASection onOpenSpec={() => setIsSpecOpen(true)} />

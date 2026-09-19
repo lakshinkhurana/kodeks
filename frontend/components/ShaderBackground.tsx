@@ -1,3 +1,5 @@
+"use client";
+
 import { useEffect, useRef, type FC } from "react";
 
 const VS_SOURCE = `attribute vec2 a_position;
