@@ -22,20 +22,25 @@ def is_transient_api_error(exc: httpx.HTTPError) -> bool:
 
 
 def get_pr_base_sha(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> str | None:
-    try:
-        response = httpx.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}", headers=_headers(token), timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        base = (data.get("base") or {}).get("sha")
-        if data.get("state") == "open" and (data.get("head") or {}).get("sha") == head_sha:
-            return base if isinstance(base, str) and base else None
-    except httpx.HTTPError as exc:
-        if is_transient_api_error(exc):
-            raise
-        logger.warning("Unable to verify base for %s/%s PR #%s", owner, repo, pr_number)
-    except (ValueError, AttributeError, TypeError):
-        logger.warning("Unable to verify base for %s/%s PR #%s", owner, repo, pr_number)
-    return None
+    response = httpx.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}", headers=_headers(token), timeout=30)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("Malformed GitHub PR response")
+    state = data.get("state")
+    head = data.get("head")
+    if state not in ("open", "closed") or not isinstance(head, dict):
+        raise ValueError("Malformed GitHub PR response")
+    sha = head.get("sha")
+    if not isinstance(sha, str) or not sha.strip():
+        raise ValueError("GitHub PR response omitted the head commit")
+    if state == "closed" or sha != head_sha:
+        return None
+    base_data = data.get("base")
+    base = base_data.get("sha") if isinstance(base_data, dict) else None
+    if not isinstance(base, str) or not base:
+        raise ValueError("GitHub PR response omitted the base commit")
+    return base
 
 
 def is_current_branch_head(token: str, owner: str, repo: str, branch: str, sha: str) -> bool:

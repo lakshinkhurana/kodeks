@@ -21,3 +21,13 @@ jobs:
             --connect-timeout 10 --max-time 80 --retry 2 --retry-max-time 100 \
             --header 'Accept: application/json' "${RENDER_URL%/}/healthz")"
           test "$body" = '{"status":"ok"}'
+      - name: Check review queue health
+        env:
+          RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
+        run: |
+          if ! result="$(curl --silent --proto '=https' --connect-timeout 10 --max-time 30 \
+            --header 'Accept: application/json' --write-out '\n%{http_code}' "${RENDER_URL%/}/review-healthz")" \
+            || [ "$result" != "$(printf '{"status":"ok"}\n200')" ]; then
+            echo "Review queue health check failed"
+            exit 1
+          fi

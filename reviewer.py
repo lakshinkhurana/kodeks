@@ -64,6 +64,7 @@ class ReviewResult:
     email_sent: bool = False
     timed_out: bool = False
     retry_after: float | None = None
+    skipped: bool = False
 
 
 
@@ -326,7 +327,7 @@ def sendRequest(
     """Generate, validate, post, and notify about an automated PR review."""
     base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha) if check_current else None
     if check_current and not base_sha:
-        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
+        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
 
     def current():
         return not check_current or get_pr_base_sha(token, owner, repo, pr_number, head_sha) == base_sha
@@ -357,10 +358,13 @@ def sendRequest(
         skipped = "Review skipped because the PR diff exceeds the model input budget."
     if skipped:
         if publish_allowed():
-            create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped + marker)
-        return ReviewResult(success=False, error=skipped)
-    if not diff or not diff.strip():
-        return ReviewResult(success=False, error="No diff to be evaluated")
+            if create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped + marker) is None:
+                return ReviewResult(success=False, error="GitHub rejected the skipped-review notice")
+        return ReviewResult(success=False, error=skipped, skipped=True)
+    if diff is None:
+        return ReviewResult(success=False, error="GitHub diff unavailable")
+    if not diff.strip():
+        return ReviewResult(success=False, error="No diff to be evaluated", skipped=True)
 
     repository = f"{owner}/{repo}"
     sot_context = ""
@@ -380,7 +384,7 @@ def sendRequest(
     if retry_transient and result.retryable:
         return result
     if not publish_allowed():
-        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
+        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
     if not result.success:
         if result.timed_out:
             logger.warning(
@@ -487,6 +491,8 @@ def process_pull_request_review(
             pr_number,
             len(result.comments),
         )
+    elif result.skipped:
+        logger.info("Review skipped for %s/%s PR #%s: %s", owner, repo, pr_number, result.error)
     elif result.timed_out and result.review_url:
         logger.warning(
             "Review timed out for %s/%s PR #%s: user notified of delay due to heavy traffic",

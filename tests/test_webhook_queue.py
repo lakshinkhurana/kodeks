@@ -55,11 +55,15 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await post(client, number)).status_code, 202)
                 self.assertEqual((await post(client, 103)).status_code, 503)
                 self.assertEqual((await client.get("/healthz")).status_code, 200)
+                response = await client.get("/review-healthz")
+                self.assertEqual(response.json(), {"status": "degraded", "reason": "backlog"})
+                self.assertEqual(response.headers["cache-control"], "no-store")
                 release.set()
                 deadline = time.monotonic() + 5
                 while len(calls) < 102 and time.monotonic() < deadline:
                     await asyncio.sleep(.01)
                 await app.state.review_queue.queue.join()
+                self.assertEqual((await client.get("/review-healthz")).json()["reason"], "recent_failure")
                 self.assertEqual((await post(client, 2)).status_code, 202)
                 self.assertEqual((await post(client, 103)).status_code, 202)
                 self.assertEqual((await post(client, 1)).status_code, 202)
@@ -67,6 +71,27 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.count(1), 2)
         self.assertEqual(calls.count(2), 1)
         self.assertEqual(len(calls), 104)
+
+    async def test_review_health_skips_and_store_failure(self):
+        from core.review_queue import ReviewQueue
+        queue = ReviewQueue()
+        app.state.review_queue = queue
+        queue.start()
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                self.assertEqual((await client.get("/review-healthz")).json(), {"status": "ok"})
+                queue.submit(lambda: ReviewResult(success=False, skipped=True), (), key="skip")
+                await queue.queue.join()
+                self.assertEqual((await client.get("/review-healthz")).status_code, 200)
+                class Offline:
+                    def health(self):
+                        raise RuntimeError("secret")
+                queue.durable = Offline()
+                response = await client.get("/review-healthz")
+                self.assertEqual(response.json(), {"status": "degraded", "reason": "store_unavailable"})
+                queue.durable = None
+        finally:
+            await queue.stop()
 
     def test_push_skips_stale_branch(self):
         from reviewer import process_push_indexing

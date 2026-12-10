@@ -20,6 +20,7 @@ class MongoReviewQueue:
             "review_jobs", write_concern=WriteConcern(w="majority"))
         self.jobs.create_index([("status", 1), ("available_at", 1)])
         self.jobs.create_index([("status", 1), ("lease_until", 1)])
+        self.jobs.create_index([("status", 1), ("failed_at", 1)])
         self.jobs.create_index("expires_at", expireAfterSeconds=0)
 
     def submit(self, args):
@@ -50,7 +51,7 @@ class MongoReviewQueue:
         if job is None:
             expired = self.jobs.update_many(
                 {"status": "running", "attempts": {"$gte": MAX_ATTEMPTS}, "lease_until": {"$lte": now}},
-                {"$set": {"status": "failed", "expires_at": now + timedelta(days=7), "retryable": False},
+                {"$set": {"status": "failed", "expires_at": now + timedelta(days=7), "retryable": False, "failed_at": now},
                  "$unset": {"lease_token": "", "lease_until": ""}})
             if expired.modified_count:
                 logger.warning("%d review jobs exhausted their lease attempts", expired.modified_count)
@@ -65,22 +66,32 @@ class MongoReviewQueue:
     def finish(self, job, result=None):
         now = datetime.now(timezone.utc)
         success = bool(getattr(result, "success", False))
+        skipped = bool(getattr(result, "skipped", False))
         retryable = bool(getattr(result, "retryable", False))
-        retry = retryable and not success and job["attempts"] < MAX_ATTEMPTS
+        retry = retryable and not success and not skipped and job["attempts"] < MAX_ATTEMPTS
         try:
             delay = max(1, min(3600, float(getattr(result, "retry_after", None) or 10 * 2 ** (job["attempts"] - 1))))
         except (TypeError, ValueError):
             delay = 30
-        fields = {"status": "pending" if retry else ("succeeded" if success else "failed")}
+        fields = {"status": "pending" if retry else ("succeeded" if success else "skipped" if skipped else "failed")}
         if retry:
             fields["available_at"] = now + timedelta(seconds=delay)
         else:
             fields.update(expires_at=now + timedelta(days=7), retryable=retryable)
+        if not retry and not success and not skipped:
+            fields["failed_at"] = now
         updated = self.jobs.update_one({"_id": job["_id"], "status": "running", "lease_token": job["lease_token"]},
                                        {"$set": fields, "$unset": {"lease_token": "", "lease_until": ""}})
-        if updated.matched_count and not retry and not success:
+        if updated.matched_count and not retry and not success and not skipped:
             logger.warning("Review job dead-lettered after %d attempts", job["attempts"])
         return updated.matched_count
+
+    def health(self):
+        if self.jobs.count_documents({"status": "pending"}, limit=80) >= 80:
+            return "backlog"
+        if self.jobs.find_one({"status": "failed", "failed_at": {"$gte": datetime.now(timezone.utc) - timedelta(minutes=20)}}, {"_id": 1}):
+            return "recent_failure"
+        return None
 
     def close(self):
         self.client.close()

@@ -35,6 +35,21 @@ class DurableQueueTests(unittest.TestCase):
         self.queue.submit(self.args)
         self.assertEqual(self.queue.jobs.find_one()['status'], 'pending')
 
+    def test_health_counts_backlog_and_real_failures_but_not_skips(self):
+        self.assertIsNone(self.queue.health())
+        self.queue.submit(self.args)
+        self.queue.finish(self.queue.claim(), SimpleNamespace(success=False, skipped=True))
+        self.assertEqual(self.queue.jobs.find_one()["status"], "skipped")
+        self.assertIsNone(self.queue.health())
+        self.queue.submit((1, "owner", "repo", 8, "abc", "main"))
+        self.queue.finish(self.queue.claim())
+        self.assertEqual(self.queue.health(), "recent_failure")
+        self.queue.jobs.update_one({"status": "failed"}, {"$set": {"failed_at": datetime.now(timezone.utc) - timedelta(minutes=21)}})
+        self.assertIsNone(self.queue.health())
+        for number in range(80):
+            self.queue.submit((1, "owner", "repo", number + 100, "abc", "main"))
+        self.assertEqual(self.queue.health(), "backlog")
+
     def test_ambiguous_failure_is_not_redelivered(self):
         self.queue.submit(self.args)
         self.queue.finish(self.queue.claim())

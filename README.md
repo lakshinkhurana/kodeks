@@ -61,7 +61,9 @@ flowchart TD
 
 The service runs two jobs at a time across reviews and default-branch indexing. Set `KODEKS_QUEUE_MONGODB_URI` to enable the durable review queue. It uses the URI's database, or `kodeks` by default, and stores job identifiers and status in `review_jobs`. It retries transient GitHub read and model failures up to three total attempts and retains terminal jobs for seven days. Use a dedicated database user with access to that database.
 
-Without that URI, the queue holds up to 100 waiting jobs in memory. Pending in-memory jobs can be lost on restart. A full queue or storage outage returns HTTP 503. GitHub records failed deliveries and [requires explicit redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries). Check Render logs for terminal review failures and queue warnings.
+Without that URI, the queue holds up to 100 waiting jobs in memory. Pending in-memory jobs can be lost on restart. A full queue or storage outage returns HTTP 503. GitHub records failed deliveries and [requires explicit redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
+
+The scheduled GitHub health workflow polls `/review-healthz` for 80 or more waiting jobs, a review failure in the past 20 minutes, or a queue storage outage. Use the workflow run and Render logs to investigate.
 
 Reviews post advisory comments by default. Set `KODEKS_ALLOW_BOT_APPROVALS=true` to opt into formal approvals for clean reviews with repository context. See [review data handling](docs/data-handling.md) before enabling the app on private repositories.
 

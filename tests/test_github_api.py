@@ -12,6 +12,19 @@ class GitHubApiTests(unittest.TestCase):
             self.assertEqual(github_api.get_pr_base_sha("t", "o", "r", 1, "head"), "base")
             self.assertIsNone(github_api.get_pr_base_sha("t", "o", "r", 1, "other"))
 
+    def test_base_sha_rejects_malformed_state_and_head(self):
+        request = httpx.Request("GET", "https://example.test")
+        for data in ({}, {"state": "unknown", "head": {"sha": "head"}},
+                     {"state": "closed", "head": {}}, {"state": "open", "head": []},
+                     {"state": "open", "head": {"sha": " "}}, []):
+            with self.subTest(data=data), patch.object(httpx, "get", return_value=httpx.Response(200, json=data, request=request)):
+                with self.assertRaises(ValueError):
+                    github_api.get_pr_base_sha("t", "o", "r", 1, "head")
+        for data in ({"state": "closed", "head": {"sha": "head"}},
+                     {"state": "open", "head": {"sha": "new"}}):
+            with self.subTest(data=data), patch.object(httpx, "get", return_value=httpx.Response(200, json=data, request=request)):
+                self.assertIsNone(github_api.get_pr_base_sha("t", "o", "r", 1, "head"))
+
     def test_diff_stream_limit(self):
         @contextlib.contextmanager
         def stream(*args, **kwargs):

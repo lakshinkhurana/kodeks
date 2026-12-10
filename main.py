@@ -3,6 +3,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
@@ -45,6 +46,23 @@ async def index():
 @app.get("/healthz")
 async def healthz():
     return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/review-healthz")
+async def review_healthz(request: Request):
+    queue = request.app.state.review_queue
+    reason = None
+    if queue.queue.qsize() >= 80:
+        reason = "backlog"
+    elif queue.last_failure is not None and time.monotonic() - queue.last_failure < 1200:
+        reason = "recent_failure"
+    if queue.durable:
+        try:
+            reason = await to_thread.run_sync(queue.durable.health) or reason
+        except Exception:
+            reason = "store_unavailable"
+    body = {"status": "degraded", "reason": reason} if reason else {"status": "ok"}
+    return JSONResponse(body, status_code=503 if reason else 200, headers={"Cache-Control": "no-store"})
 
 
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:

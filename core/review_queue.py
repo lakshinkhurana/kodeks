@@ -18,6 +18,7 @@ class ReviewQueue:
         self.stopping = False
         self.workers = []
         self.running = 0
+        self.last_failure = None
 
     def start(self):
         self.workers = [asyncio.create_task(self._worker()) for _ in range(2)]
@@ -61,11 +62,15 @@ class ReviewQueue:
             self.running += 1
             try:
                 result = await to_thread.run_sync(function, *args, abandon_on_cancel=True)
+                if key is not None and not getattr(result, "success", False) and not getattr(result, "skipped", False):
+                    self.last_failure = time.monotonic()
                 if key is not None and getattr(result, "success", False):
                     self.recent[key] = time.monotonic() + 300
                     while len(self.recent) > 1000:
                         self.recent.popitem(last=False)
             except Exception:
+                if key is not None:
+                    self.last_failure = time.monotonic()
                 logger.exception("Background job failed")
             finally:
                 self.running -= 1
