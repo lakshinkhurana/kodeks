@@ -239,7 +239,7 @@ def _get_sot_context_unlocked(
         store = sot_store or get_default_store(repository)
 
         version_sha = store.get_commit_sha(repository)
-        if (base_sha is None or version_sha == base_sha) and store.has_symbols(repository):
+        if (base_sha is not None and version_sha == base_sha) or (base_sha is None and store.has_symbols(repository)):
             version_sha = version_sha or "HEAD"
             context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
             if context:
@@ -247,7 +247,7 @@ def _get_sot_context_unlocked(
                     "SOT enriched review for %s @ %s using base SOT (len=%d)",
                     repository, pr_head_sha[:7], len(context)
                 )
-            return context or None
+            return context
 
         owner, repo_name = repository.split("/", 1) if "/" in repository else ("", repository)
         local_repo_dir = _resolve_local_repo_path(repo_name)
@@ -265,7 +265,12 @@ def _get_sot_context_unlocked(
 
         version_sha = store.get_commit_sha(repository) or "HEAD"
         context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
-        return context or None
+        if context:
+            logger.info(
+                "SOT enriched review for %s @ %s using base SOT (len=%d)",
+                repository, pr_head_sha[:7], len(context)
+            )
+        return context
 
     except Exception as exc:
         logger.warning("SOT enrichment failed gracefully: %s", exc)
@@ -358,10 +363,10 @@ def sendRequest(
         return ReviewResult(success=False, error="No diff to be evaluated")
 
     repository = f"{owner}/{repo}"
-    sot_context = None
+    sot_context = ""
 
-    from core.diff_parser import changed_lines_by_file, partition_review_comments
-    changed_files = list(changed_lines_by_file(diff).keys())
+    from core.diff_parser import changed_files_for_context, partition_review_comments
+    changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
     if changed_files:
         base_version = {"base_sha": base_sha} if base_sha else {}
         sot_context = _get_sot_context(
@@ -404,8 +409,10 @@ def sendRequest(
     body = "### Kodeks Automated Review\n\n"
     if omitted_context:
         body += "Repository context exceeded the input budget. This review used the PR diff only.\n\n"
-    elif not sot_context:
+    elif sot_context is None:
         body += "Repository context was unavailable. This review used the PR diff only.\n\n"
+    elif not sot_context:
+        body += "No matching Python repository context was found. This review used the PR diff only.\n\n"
     if general_findings:
         body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
     event = "COMMENT"

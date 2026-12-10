@@ -78,7 +78,7 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for alias in node.names:
-            self.imports[alias.asname or alias.name.split(".")[0]] = alias.name
+            self.imports[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
 
     def visit_ImportFrom(self, node):
         base = node.module or ""
@@ -177,14 +177,17 @@ def _resolve(caller: dict[str, Any], expression: str, registry: dict[str, Any]) 
         if caller.get("class_name"):
             candidates.append(f"{module}.{caller['class_name']}.{expression}")
         candidates.append(f"{module}.{expression}")
-        if len(names.get(expression, [])) == 1:
-            return names[expression][0]
+        if imported := caller["imports"].get(expression):
+            candidates.append(imported)
     else:
         first, rest = expression.split(".", 1)
         if imported := caller["imports"].get(first):
             candidates.append(f"{imported}.{rest}")
         candidates.append(f"{module}.{expression}")
-    return next((qualified[x] for x in candidates if x in qualified), None)
+    resolved = next((qualified[x] for x in candidates if x in qualified), None)
+    if resolved is None and "." not in expression and len(names.get(expression, [])) == 1:
+        return names[expression][0]
+    return resolved
 
 def build_global_graph(functions: list[dict[str, Any]], registry: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     registry, edges, seen = registry or build_registry(functions), [], set()

@@ -95,6 +95,26 @@ class SourceOfTruthTests(unittest.TestCase):
         self.assertIn("External Callee Contracts Invoked in Diff", prompt_with_diff)
         self.assertIn("helper", prompt_with_diff)
 
+    def test_new_module_diff_resolves_aliased_base_contract(self):
+        index_repository(FIXTURES, self.repo, commit_sha="base", store=self.store)
+        diff = ("diff --git a/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n"
+                "@@ -0,0 +1,2 @@\n+from helpers import external as run_helper\n"
+                "+result = run_helper()\n")
+        context = build_sot_context_prompt(self.repo, ["new.py"], self.store, "base", diff=diff)
+        self.assertIn("Callee contract 'external'", context)
+
+    def test_new_module_resolves_multiline_relative_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            pkg.mkdir()
+            (pkg / "helpers.py").write_text("def external(): pass\n")
+            index_repository(tmp, self.repo, commit_sha="base", store=self.store)
+            diff = ("diff --git a/pkg/new.py b/pkg/new.py\n--- /dev/null\n+++ b/pkg/new.py\n"
+                    "@@ -0,0 +1,4 @@\n+from .helpers import (\n+    external as run_helper,\n+)\n"
+                    "+result = run_helper()\n")
+            context = build_sot_context_prompt(self.repo, ["pkg/new.py"], self.store, "base", diff=diff)
+        self.assertIn("Callee contract 'external'", context)
+
     def test_hypothesis_quarantine_and_provenance(self):
         from arch.sot import record_candidate_hypothesis
         hyp = record_candidate_hypothesis(
@@ -144,6 +164,16 @@ class SourceOfTruthTests(unittest.TestCase):
         with patch.object(self.store, "get_commit_sha", side_effect=RuntimeError("disk error")):
             safe_context = _get_sot_context(self.repo, ["helpers.py"], "abc1234", sot_store=self.store)
             self.assertIsNone(safe_context)
+
+    def test_empty_exact_snapshot_is_reused(self):
+        from unittest.mock import patch
+        from reviewer import _get_sot_context
+
+        self.store.replace_snapshot(self.repo, "empty-sha", [], [], [])
+        with patch("arch.sot.index_repository") as index:
+            result = _get_sot_context(self.repo, ["app.js"], "head", self.store, base_sha="empty-sha")
+        self.assertEqual(result, "")
+        index.assert_not_called()
 
     def test_replace_snapshot_prunes_stale_symbols(self):
         # Initial index with symbols

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import re
+import shlex
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -24,6 +25,32 @@ def changed_lines_by_file(diff: str) -> dict[str, set[int]]:
             elif line.startswith(" "):
                 new_line += 1
     return dict(result)
+
+
+def changed_files_for_context(diff: str) -> list[str]:
+    """Collect both sides of changed files, including deletions and renames."""
+    paths: dict[str, None] = {}
+    in_hunk = False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            try:
+                parts = shlex.split(line[11:])
+            except ValueError:
+                continue
+            if len(parts) == 2:
+                for path, prefix in zip(parts, ("a/", "b/")):
+                    if path.startswith(prefix):
+                        paths[path[2:]] = None
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif not in_hunk and line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            paths[line.split(" ", 2)[2]] = None
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
+            path = line[4:].split("\t", 1)[0]
+            if path.startswith(("a/", "b/")):
+                paths[path[2:]] = None
+    return list(paths)
 
 
 def partition_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20) -> tuple[list[dict[str, object]], list[str]]:

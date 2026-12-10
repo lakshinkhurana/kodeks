@@ -1,7 +1,69 @@
 """Source of Truth prompt context builder."""
 from __future__ import annotations
 
+import ast
+from importlib.util import resolve_name
+from pathlib import PurePosixPath
+import re
+import textwrap
+
+from core.diff_parser import changed_files_for_context
+
 from arch.sot.store import SourceOfTruthStore
+
+
+def _diff_callees(diff: str) -> set[str]:
+    callees = set()
+    for section in re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE):
+        paths = changed_files_for_context(section)
+        path = next((p for p in reversed(paths) if p.endswith(".py")), "")
+        parent = PurePosixPath(path).parent
+        package = ".".join(parent.parts) if str(parent) != "." else ""
+        aliases = {}
+        source_lines, added = [], []
+        for line in section.splitlines():
+            if line.startswith(("+++ ", "--- ")) or not line.startswith(("+", " ")):
+                continue
+            source = line[1:]
+            source_lines.append(source)
+            if line.startswith("+"):
+                added.append(source)
+        statements = []
+        for source in ("\n".join(source_lines), "\n".join(added)):
+            try:
+                statements = list(ast.walk(ast.parse(textwrap.dedent(source))))
+                break
+            except SyntaxError:
+                pass
+        else:
+            for source in source_lines:
+                try:
+                    statements.extend(ast.parse(source.strip()).body)
+                except SyntaxError:
+                    continue
+        for stmt in statements:
+            if isinstance(stmt, ast.Import):
+                for item in stmt.names:
+                    head = item.name.split(".", 1)[0]
+                    aliases[item.asname or head] = item.name if item.asname else head
+            elif isinstance(stmt, ast.ImportFrom):
+                module = stmt.module or ""
+                if stmt.level:
+                    try:
+                        module = resolve_name("." * stmt.level + module, package)
+                    except (ImportError, ValueError):
+                        continue
+                if module:
+                    for item in stmt.names:
+                        if item.name != "*":
+                            aliases[item.asname or item.name] = f"{module}.{item.name}"
+        for call in re.findall(r"\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\(", "\n".join(added)):
+            head, dot, tail = call.partition(".")
+            if head in aliases:
+                callees.add(aliases[head] + dot + tail)
+            else:
+                callees.add(call.rsplit(".", 1)[-1])
+    return callees
 
 
 def build_sot_context_prompt(
@@ -44,15 +106,14 @@ def build_sot_context_prompt(
 
     # 2. Callee contracts for functions invoked in diff additions
     if diff:
-        import re
-        added_text = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
-        called_names = set(re.findall(r"\b([a-zA-Z_]\w*)\s*\(", added_text))
         callee_lines: list[str] = []
         ignored = {"print", "len", "range", "str", "int", "float", "list", "dict", "set", "round", "isinstance", "super", "getattr", "setattr", "append", "get", "items", "keys", "values", "update"}
-        for name in sorted(called_names):
-            if name in ignored:
-                continue
-            candidates = store.find_symbols_by_name(repository, name)
+        for name in sorted(_diff_callees(diff) - ignored):
+            if "." in name:
+                symbol = store.get_symbol(repository, name)
+                candidates = [symbol] if symbol else []
+            else:
+                candidates = store.find_symbols_by_name(repository, name)
             for sym in candidates[:2]:
                 sync_warning = " [CRITICAL: Synchronous def - cannot be awaited]" if not sym.is_async else ""
                 callee_lines.append(f"- Callee contract '{sym.qualname}': is_async={sym.is_async}, params={sym.parameters}{sync_warning}")

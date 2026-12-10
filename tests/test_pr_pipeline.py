@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from core.diff_parser import changed_lines_by_file, validate_review_comments
+from core.diff_parser import changed_files_for_context, changed_lines_by_file, validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import create_pr_review
 from reviewer import ReviewResult, _parse_review_comments, sendRequest
@@ -23,6 +23,16 @@ index 1111111..2222222 100644
 class DiffParserTests(unittest.TestCase):
     def test_collects_only_added_lines(self):
         self.assertEqual(changed_lines_by_file(DIFF), {"app.py": {5, 6}})
+
+    def test_context_paths_include_deletions_and_renames(self):
+        diff = ("diff --git a/deleted.py b/deleted.py\n--- a/deleted.py\n+++ /dev/null\n"
+                "@@ -1 +0,0 @@\n-old\n"
+                "diff --git a/old.py b/new.py\nsimilarity index 100%\n"
+                "rename from old.py\nrename to new.py\n"
+                "diff --git a/old name.py b/new name.py\n"
+                "rename from old name.py\nrename to new name.py\n")
+        self.assertEqual(changed_files_for_context(diff), ["deleted.py", "old.py", "new.py", "old name.py", "new name.py"])
+        self.assertEqual(changed_lines_by_file(diff), {})
 
     def test_discards_comments_outside_the_changed_lines(self):
         comments = [
@@ -64,6 +74,18 @@ class ReviewerParsingTests(unittest.TestCase):
                 with patch("reviewer._get_sot_context", return_value=None):
                     sendRequest("token", "owner", "repo", 1, "sha")
                 self.assertEqual(publish.call_args.kwargs["event"], "COMMENT")
+
+    def test_empty_context_is_distinct_from_unavailable_and_does_not_approve(self):
+        diff = "diff --git a/old.py b/old.py\n--- a/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+        with patch("reviewer.fetch_pr_diff", return_value=diff), patch(
+            "reviewer._get_sot_context", return_value=""
+        ) as context, patch("reviewer._request_llm_review", return_value=ReviewResult(success=True)), patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ) as publish, patch.dict(os.environ, {"KODEKS_ALLOW_BOT_APPROVALS": "true"}):
+            sendRequest("token", "owner", "repo", 1, "sha")
+        self.assertEqual(context.call_args.args[1], ["old.py"])
+        self.assertIn("No matching Python repository context", publish.call_args.kwargs["body"])
+        self.assertEqual(publish.call_args.kwargs["event"], "COMMENT")
 
     def test_transient_github_read_failure_can_be_retried(self):
         import httpx

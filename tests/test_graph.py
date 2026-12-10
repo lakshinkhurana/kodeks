@@ -1,5 +1,6 @@
 import json
 import unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from arch.graph import analyze_project, generate_docstrings
@@ -12,6 +13,20 @@ class GraphTests(unittest.TestCase):
         nodes, pairs = {x["id"]: x for x in graph["functions"]}, {(x["from"], x["to"]) for x in graph["edges"]}
         self.assertEqual(nodes["service.helper"]["docstring"], "Return a value.")
         self.assertTrue({("service.Worker.run", "service.helper"), ("service.Worker.run", "service.Worker.local"), ("service.Worker.run", "helpers.external")} <= pairs)
+    def test_resolves_aliased_and_dotted_imports_before_name_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "module.py").write_text("def add(): pass\n")
+            (root / "helpers.py").write_text("def add(): pass\n")
+            (root / "app.py").write_text(
+                "from helpers import add as inc\nimport pkg.module\n"
+                "def run():\n    inc()\n    pkg.module.add()\n"
+            )
+            pairs = {(e["from"], e["to"]) for e in analyze_project(root)["edges"]}
+        self.assertIn(("app.run", "helpers.add"), pairs)
+        self.assertIn(("app.run", "pkg.module.add"), pairs)
+
     def test_docstring_request_retries_rate_limit(self):
         class Response:
             def __init__(self, status, data=None): self.status_code, self.data, self.headers = status, data, {"Retry-After": "0"}
