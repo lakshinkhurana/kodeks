@@ -1,6 +1,7 @@
 """GitHub API client for pull-request review operations."""
 
 import logging
+from urllib.parse import quote
 
 import httpx
 
@@ -10,6 +11,33 @@ GITHUB_API_BASE = "https://api.github.com"
 
 def _headers(token: str, accept: str = "application/vnd.github+json") -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def is_current_open_pr(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> bool:
+    try:
+        response = httpx.get(
+            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}",
+            headers=_headers(token), timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data.get("state") == "open" and (data.get("head") or {}).get("sha") == head_sha
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        logger.warning("Unable to verify current head for %s/%s PR #%s", owner, repo, pr_number)
+        return False
+
+
+def is_current_branch_head(token: str, owner: str, repo: str, branch: str, sha: str) -> bool:
+    try:
+        response = httpx.get(
+            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/branches/{quote(branch, safe='')}",
+            headers=_headers(token), timeout=30,
+        )
+        response.raise_for_status()
+        return (response.json().get("commit") or {}).get("sha") == sha
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        logger.warning("Unable to verify branch head for %s/%s", owner, repo)
+        return False
 
 
 def fetch_pr_diff(token: str, owner: str, repo: str, pr_number: int) -> str | None:

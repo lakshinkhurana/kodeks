@@ -3,18 +3,30 @@ import hmac
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from reviewer import process_pull_request_review
+from core.review_queue import ReviewQueue
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.review_queue = ReviewQueue()
+    app.state.review_queue.start()
+    try:
+        yield
+    finally:
+        await app.state.review_queue.stop()
+
+
+app = FastAPI(lifespan=lifespan)
 
 @app.get("/")
 async def index():
@@ -37,7 +49,7 @@ def _verify_webhook_signature(body: bytes, signature_header: str | None, secret:
 
 
 @app.post("/webhook", status_code=202)
-async def webhook(request: Request, background_tasks: BackgroundTasks):
+async def webhook(request: Request):
     body = await request.body()
     secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
     if not _verify_webhook_signature(body, request.headers.get("X-Hub-Signature-256"), secret):
@@ -65,7 +77,10 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
             if installation_id and full_name and after_sha and "/" in full_name:
                 owner, repo = full_name.split("/", 1)
                 from reviewer import process_push_indexing
-                background_tasks.add_task(process_push_indexing, installation_id, owner, repo, after_sha)
+                if not request.app.state.review_queue.submit(
+                    process_push_indexing, (installation_id, owner, repo, after_sha, default_branch)
+                ):
+                    return JSONResponse({"status": "busy"}, status_code=503)
                 logger.info("Accepted push on %s for %s @ %s", default_branch, full_name, after_sha[:7])
                 return {"status": "accepted"}
         return {"status": "ignored"}
@@ -86,8 +101,10 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
         return {"status": "ignored"}
 
     owner, repo = full_name.split("/", 1)
-    background_tasks.add_task(
-        process_pull_request_review, installation_id, owner, repo, pr_number, head_sha, base_ref
-    )
+    if not request.app.state.review_queue.submit(
+        process_pull_request_review, (installation_id, owner, repo, pr_number, head_sha, base_ref),
+        key=(full_name.lower(), pr_number, head_sha),
+    ):
+        return JSONResponse({"status": "busy"}, status_code=503)
     logger.info("Accepted %s event for %s PR #%s", action, full_name, pr_number)
     return {"status": "accepted"}

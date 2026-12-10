@@ -54,8 +54,10 @@ flowchart TD
 
 ### 1. Webhook Ingestion & Cryptographic Authentication
 * **FastAPI Gateway (`main.py`):** Receives GitHub webhook events (`pull_request: opened, synchronize`). Validates payload authenticity using HMAC-SHA256 signature verification (`X-Hub-Signature-256`).
-* **Non-blocking Dispatch:** Immediately returns HTTP `202 Accepted` to satisfy GitHub's 10-second webhook deadline and dispatches review workloads to FastAPI background workers.
+* **Non-blocking Dispatch:** Immediately returns HTTP `202 Accepted` to satisfy GitHub's 10-second webhook deadline and dispatches review workloads to a bounded in-process queue.
 * **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
+
+The queue accepts up to 100 waiting jobs and runs two at a time across reviews and default-branch indexing. A full or stopping queue returns HTTP 503; redeliver the webhook later. Pending work is not durable across restarts. Shutdown waits up to 10 seconds for the queue to drain; running synchronous operations may continue during shutdown until the host terminates the process. Successful review deliveries are deduplicated briefly; failed reviews can be redelivered.
 
 ### 2. Static Analysis & Source of Truth (SOT)
 Generic AI reviewers hallucinate architectural impact because they only see the diff chunk. KODEKS features an **AST-driven Source of Truth (SOT) engine** (`arch/sot/`):

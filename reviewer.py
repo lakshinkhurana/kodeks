@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ load_dotenv()
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
-from core.github_api import create_pr_review, fetch_pr_diff, post_pr_comment
+from core.github_api import create_pr_review, fetch_pr_diff, is_current_branch_head, is_current_open_pr, post_pr_comment
 from core.github_auth import get_installation_token
 
 logger = logging.getLogger(__name__)
@@ -191,10 +192,14 @@ def _get_git_head_sha(repo_dir: Path) -> str | None:
     return None
 
 
-_indexing_locks: set[str] = set()
+_sot_locks = [threading.Lock() for _ in range(64)]
 
 
-def _get_sot_context(
+def _sot_lock(repository: str):
+    return _sot_locks[hash(repository.lower()) % len(_sot_locks)]
+
+
+def _get_sot_context_unlocked(
     repository: str,
     changed_files: list[str],
     pr_head_sha: str,
@@ -245,32 +250,37 @@ def _get_sot_context(
         return None
 
 
+def _get_sot_context(repository, *args, **kwargs):
+    with _sot_lock(repository):
+        return _get_sot_context_unlocked(repository, *args, **kwargs)
+
+
 def process_push_indexing(
     installation_id: int,
     owner: str,
     repo: str,
     commit_sha: str,
+    default_branch: str | None = None,
 ) -> None:
     """Indexes SOT on push to the repository default branch."""
     repository = f"{owner}/{repo}"
-    if repository in _indexing_locks:
-        logger.info("Indexing already active for %s, skipping duplicate push", repository)
-        return
-    _indexing_locks.add(repository)
     try:
-        from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
-        store = get_default_store(repository)
-        local_repo_dir = _resolve_local_repo_path(repo)
-        if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
-            index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
-        else:
-            token = get_installation_token(installation_id)
-            index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
-        logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
+        with _sot_lock(repository):
+            token = get_installation_token(installation_id) if default_branch else None
+            if default_branch and not is_current_branch_head(token, owner, repo, default_branch, commit_sha):
+                logger.info("Skipping superseded or unavailable branch head for %s", repository)
+                return
+            from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
+            store = get_default_store(repository)
+            local_repo_dir = _resolve_local_repo_path(repo)
+            if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
+                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
+            else:
+                token = token or get_installation_token(installation_id)
+                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
+            logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
         logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
-    finally:
-        _indexing_locks.discard(repository)
 
 
 def sendRequest(
@@ -282,8 +292,14 @@ def sendRequest(
     notification_email: str | None = None,
     sot_store: Any | None = None,
     base_ref: str = "main",
+    check_current: bool = False,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
+    def current():
+        return not check_current or is_current_open_pr(token, owner, repo, pr_number, head_sha)
+
+    if not current():
+        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
     diff = fetch_pr_diff(token, owner, repo, pr_number)
     if not diff or not diff.strip():
         return ReviewResult(success=False, error="No diff to be evaluated")
@@ -299,6 +315,8 @@ def sendRequest(
         )
 
     result = _request_llm_review(diff, sot_context=sot_context)
+    if not current():
+        return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
     if not result.success:
         if result.timed_out:
             logger.warning(
@@ -310,7 +328,7 @@ def sendRequest(
                 body=TIMEOUT_REVIEW_BODY,
                 event="COMMENT",
             )
-            if review is None:
+            if review is None and current():
                 review = post_pr_comment(token, owner, repo, pr_number, TIMEOUT_REVIEW_BODY)
             if review and isinstance(review, dict):
                 result.review_url = review.get("html_url")
@@ -372,7 +390,7 @@ def process_pull_request_review(
 
     recipient = resolve_notification_email(installation_id, f"{owner}/{repo}")
     try:
-        result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref)
+        result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True)
     except Exception as exc:
         logger.exception("Unhandled error processing review for %s/%s PR #%s: %s", owner, repo, pr_number, exc)
         return ReviewResult(success=False, error=f"Unexpected error: {exc}")
