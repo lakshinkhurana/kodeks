@@ -1,78 +1,92 @@
 "use client";
 
-import type { FC } from "react";
-import { GITHUB_REPO_URL } from "@/lib/constants";
+import { useRef, type FC } from "react";
+import { GitFork } from "lucide-react";
+import { APP_NAME, GITHUB_APP_INSTALL_URL, GITHUB_REPO_URL } from "@/lib/constants";
+
+const sections = [
+  ["#problem", "Context"],
+  ["#pipeline", "How it works"],
+  ["#review", "Review example"],
+  ["#manifesto", "Manifesto"],
+];
 
 interface SystemHeaderProps {
-  frame: string;
-  clock: string;
   onOpenSpec?: () => void;
 }
 
-export const SystemHeader: FC<SystemHeaderProps> = ({ frame, clock, onOpenSpec }) => {
+export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
+  const menu = useRef<HTMLDetailsElement>(null);
+  const navItem = "flex min-h-11 items-center rounded px-3 text-sm text-secondary-fixed transition-colors hover:bg-surface-container hover:text-primary-fixed";
+  const navigation = (
+    <>
+      {sections.map(([href, label]) => (
+        <a key={href} href={href} className={navItem} onClick={() => menu.current?.removeAttribute("open")}>
+          {label}
+        </a>
+      ))}
+      {onOpenSpec && (
+        <button type="button" className={navItem} onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true });
+          onOpenSpec();
+        }}>Spec</button>
+      )}
+    </>
+  );
+
   return (
-    <header className="fixed top-0 left-0 w-full pointer-events-none z-50 transition-all duration-300 backdrop-blur-md bg-background/70 border-b border-outline-variant/30 pt-[env(safe-area-inset-top,0px)]">
-      <div className="min-h-16 py-2 w-full px-4 sm:px-6 md:px-8 lg:px-gutter-desktop flex items-center justify-between gap-2 md:gap-4 pointer-events-auto">
-        {/* Left Telemetry */}
-        <div className="flex items-center gap-space-sm min-w-0">
-          <span className="w-1.5 h-1.5 bg-primary-fixed inline-block shrink-0 animate-pulse shadow-[0_0_6px_#d4ff00]" />
-          <div className="flex flex-col min-w-0">
-            <span className="font-label-meta text-[10px] md:text-label-meta text-on-surface-variant uppercase tracking-widest flex items-center gap-1.5 truncate">
-              SCROLL TO DIVE IN
-            </span>
-            <span className="font-label-meta text-[9px] md:text-[11px] text-secondary-container tracking-tight truncate">
-              COORD: [37.7749° N, 122.4194° W] //{" "}
-              <span className="text-primary-fixed" id="telemetry-frame">
-                {frame || "FRAME_01"}
-              </span>
-            </span>
-          </div>
-        </div>
+    <header className="sticky top-0 z-50 border-b border-outline-variant bg-background/95 pt-[env(safe-area-inset-top,0px)]">
+      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:px-6 lg:px-gutter-desktop">
+        <a href="#hero" aria-label="Kodeks home" className="inline-flex min-h-11 shrink-0 items-center gap-2 font-headline-md text-base font-bold tracking-wide text-primary">
+          <span aria-hidden="true" className="size-1.5 bg-primary-fixed" />
+          {APP_NAME}
+        </a>
 
-        {/* Right Status & Controls */}
-        <div className="flex items-center gap-2 sm:gap-space-md shrink-0">
-          <div className="flex items-center gap-space-xs">
-            <span className="w-2 h-2 rounded-full bg-primary-fixed animate-ping" />
-            <span className="font-label-meta text-[10px] md:text-label-meta text-on-surface uppercase tracking-widest hidden sm:inline">
-              SYSTEM ONLINE
-            </span>
-            <span className="font-label-meta text-[10px] md:text-label-meta text-outline-variant hidden sm:inline">
-              //
-            </span>
-            <span
-              className="font-label-code text-[10px] md:text-label-meta text-on-surface-variant font-medium whitespace-nowrap"
-              id="telemetry-clock"
-            >
-              {clock || "2026.09.16::00:00:00Z"}
-            </span>
-          </div>
+        <nav aria-label="Main navigation" className="hidden items-center lg:flex">
+          {navigation}
+        </nav>
 
-          {onOpenSpec && (
-            <button
-              onClick={onOpenSpec}
-              data-reticle="[SPEC // DOCS]"
-              className="hidden lg:flex items-center gap-1 text-[11px] font-label-code text-secondary-fixed hover:text-primary-fixed px-2 py-1 rounded border border-outline-variant/40 hover:border-primary-fixed transition-colors"
-            >
-              <span>SPEC</span>
-            </button>
-          )}
-
+        <div className="flex shrink-0 items-center gap-2">
           <a
             href={GITHUB_REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            data-reticle="[REPO // GITHUB]"
-            title="KODEKS GitHub Repository"
-            className="w-8 h-8 rounded-full bg-primary flex items-center justify-center shrink-0 shadow-[0_0_12px_rgba(255,255,255,0.2)] hover:scale-105 transition-transform"
+            aria-label="Kodeks GitHub repository"
+            className="hidden size-11 items-center justify-center rounded text-secondary-fixed transition-colors hover:bg-surface-container hover:text-primary-fixed lg:inline-flex"
           >
-            <span className="material-symbols-outlined text-on-primary text-[18px]">person</span>
+            <GitFork size={18} aria-hidden="true" />
           </a>
-        </div>
-      </div>
+          <a
+            href={GITHUB_APP_INSTALL_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-11 items-center whitespace-nowrap rounded bg-primary-fixed px-3 text-sm font-semibold text-on-primary-fixed transition-colors hover:bg-primary"
+          >
+            Install GitHub App
+          </a>
 
-      <div className="w-full flex justify-between px-space-md pointer-events-none -mt-space-sm select-none">
-        <span className="font-label-meta text-[10px] text-outline-variant">┌</span>
-        <span className="font-label-meta text-[10px] text-outline-variant">┐</span>
+          <details
+            ref={menu}
+            className="lg:hidden"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && event.currentTarget.open) {
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector("summary")?.focus();
+              }
+            }}
+          >
+            <summary className="flex min-h-11 cursor-pointer list-none items-center rounded px-2 text-sm font-medium text-secondary-fixed [&::-webkit-details-marker]:hidden">
+              Menu
+            </summary>
+            <nav aria-label="Mobile navigation" className="absolute inset-x-0 top-full grid max-h-[calc(100dvh-4rem)] overflow-y-auto border-b border-outline-variant bg-background p-3 shadow-xl">
+              {navigation}
+              <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" className={`${navItem} gap-2`}>
+                <GitFork size={16} aria-hidden="true" />
+                GitHub repository
+              </a>
+            </nav>
+          </details>
+        </div>
       </div>
     </header>
   );

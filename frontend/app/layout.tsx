@@ -3,18 +3,17 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "KODEKS — Reconstructive Code Review Engine",
+  title: "Kodeks — AI code reviews for GitHub pull requests",
   description:
-    "A context-aware code review engine that understands your whole repository, not just your diff.",
+    "Get automated GitHub pull request reviews with inline findings and call-graph context for Python code.",
   icons: {
-    icon: "/window.svg",
+    icon: process.env.KODEKS_STATIC_EXPORT === "1" ? "/kodeks/window.svg" : "/window.svg",
   },
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 5,
   viewportFit: "cover",
   themeColor: "#08090d",
 };
@@ -33,12 +32,8 @@ export default function RootLayout({
           href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap"
           rel="stylesheet"
         />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap"
-          rel="stylesheet"
-        />
       </head>
-      <body className="bg-background font-body-md text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-fixed min-h-screen relative overflow-x-hidden">
+      <body className="min-h-screen bg-background font-body-md text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-fixed">
         {children}
       </body>
     </html>

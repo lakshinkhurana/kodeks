@@ -3,16 +3,14 @@
 import { useEffect, useRef, type FC } from "react";
 
 const VS_SOURCE = `attribute vec2 a_position;
-varying vec2 v_texCoord;
 void main() {
-  v_texCoord = a_position * 0.5 + 0.5;
   gl_Position = vec4(a_position, 0.0, 1.0);
 }`;
 
 const FS_SOURCE = `precision highp float;
-uniform float u_time;
 uniform vec2 u_resolution;
-uniform vec2 u_mouse;
+uniform vec2 u_pointer;
+uniform float u_time;
 
 vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec2 mod289(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -47,12 +45,8 @@ float snoise(vec2 v) {
 }
 
 void main() {
-    vec2 uv = gl_FragCoord.xy / u_resolution.xy;
     vec2 p = (gl_FragCoord.xy - 0.5 * u_resolution.xy) / min(u_resolution.x, u_resolution.y);
-    
-    vec2 mouse = (u_mouse.xy / u_resolution.xy) * 2.0 - 1.0;
-    p += mouse * 0.04;
-
+    p += (u_pointer * 2.0 - 1.0) * 0.04;
     float t = u_time * 0.22;
 
     vec3 bgColor = vec3(0.031, 0.035, 0.051);
@@ -95,63 +89,41 @@ void main() {
 }`;
 
 export const ShaderBackground: FC = () => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const gl =
-      canvas.getContext("webgl", { antialias: false, powerPreference: "high-performance" }) ||
-      (canvas.getContext("experimental-webgl") as WebGLRenderingContext | null);
-
+    const gl = canvas.getContext("webgl", { antialias: false, preserveDrawingBuffer: true });
     if (!gl) return;
 
-    function syncSize() {
-      if (!canvas) return;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const dw = Math.floor(w * dpr);
-      const dh = Math.floor(h * dpr);
-      if (canvas.width !== dw || canvas.height !== dh) {
-        canvas.width = dw;
-        canvas.height = dh;
+    const compileShader = (type: number, source: string) => {
+      const shader = gl.createShader(type);
+      if (!shader) return null;
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        gl.deleteShader(shader);
+        return null;
       }
-    }
-    syncSize();
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(syncSize);
-      resizeObserver.observe(canvas);
-    }
-    window.addEventListener("resize", syncSize, { passive: true });
-
-    function compileShader(type: number, src: string) {
-      if (!gl) return null;
-      const s = gl.createShader(type);
-      if (!s) return null;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-        console.warn("Shader compile warning:", gl.getShaderInfoLog(s));
-      }
-      return s;
-    }
+      return shader;
+    };
 
     const vs = compileShader(gl.VERTEX_SHADER, VS_SOURCE);
     const fs = compileShader(gl.FRAGMENT_SHADER, FS_SOURCE);
     if (!vs || !fs) return;
 
     const prog = gl.createProgram();
-    if (!prog) return;
+    const buf = gl.createBuffer();
+    if (!prog || !buf) return;
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
     gl.useProgram(prog);
 
-    const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(
       gl.ARRAY_BUFFER,
@@ -163,64 +135,65 @@ export const ShaderBackground: FC = () => {
     gl.enableVertexAttribArray(pos);
     gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
 
-    const uTime = gl.getUniformLocation(prog, "u_time");
-    const uRes = gl.getUniformLocation(prog, "u_resolution");
-    const uMouse = gl.getUniformLocation(prog, "u_mouse");
+    const resolution = gl.getUniformLocation(prog, "u_resolution");
+    const pointerUniform = gl.getUniformLocation(prog, "u_pointer");
+    const timeUniform = gl.getUniformLocation(prog, "u_time");
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    const pointer = {x:0.5,y:0.5};
+    let frame = 0;
+    let lastDraw = -Infinity;
 
-    const mouse = { x: canvas.width / 2, y: canvas.height / 2 };
-
-    function onMouseMove(event: MouseEvent) {
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width && rect.height) {
-        const nx = (event.clientX - rect.left) / rect.width;
-        const ny = 1.0 - (event.clientY - rect.top) / rect.height;
-        mouse.x = nx * canvas.width;
-        mouse.y = ny * canvas.height;
-      }
-    }
-    window.addEventListener("mousemove", onMouseMove, { passive: true });
-
-    let rafId: number;
-    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-    function render(t: number) {
-      if (!gl || !canvas) return;
+    const draw = (now: number) => {
       gl.viewport(0, 0, canvas.width, canvas.height);
-      const effectiveTime = prefersReducedMotion ? 1000 : t;
-      if (uTime) gl.uniform1f(uTime, effectiveTime * 0.001);
-      if (uRes) gl.uniform2f(uRes, canvas.width, canvas.height);
-      if (uMouse) gl.uniform2f(uMouse, mouse.x, mouse.y);
+      gl.uniform2f(resolution, canvas.width, canvas.height);
+      gl.uniform2f(pointerUniform, reducedMotion.matches ? 0.5 : pointer.x, reducedMotion.matches ? 0.5 : pointer.y);
+      gl.uniform1f(timeUniform, reducedMotion.matches ? 1 : now / 1000);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      if (!prefersReducedMotion) {
-        rafId = requestAnimationFrame(render);
-      }
-    }
+      lastDraw = now;
+    };
 
-    rafId = requestAnimationFrame(render);
+    const animate = (now: number) => {
+      if (now - lastDraw >= 32) draw(now);
+      frame = requestAnimationFrame(animate);
+    };
+
+    const resize = () => {
+      const scale = Math.min(1, 1080 / canvas.clientWidth, 720 / canvas.clientHeight);
+      canvas.width = Math.max(1, Math.round(canvas.clientWidth * scale));
+      canvas.height = Math.max(1, Math.round(canvas.clientHeight * scale));
+      draw(performance.now());
+    };
+
+    const track = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      pointer.x = event.clientX / window.innerWidth;
+      pointer.y = 1 - event.clientY / window.innerHeight;
+    };
+
+    const updateMotion = () => {
+      cancelAnimationFrame(frame);
+      if (reducedMotion.matches) draw(performance.now());
+      else frame = requestAnimationFrame(animate);
+    };
+
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas);
+    resize();
+    updateMotion();
+    window.addEventListener("pointermove", track, {passive:true});
+    reducedMotion.addEventListener("change", updateMotion);
 
     return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", syncSize);
-      window.removeEventListener("mousemove", onMouseMove);
-      if (resizeObserver) resizeObserver.disconnect();
-      if (gl) {
-        gl.deleteBuffer(buf);
-        gl.deleteProgram(prog);
-        gl.deleteShader(vs);
-        gl.deleteShader(fs);
-      }
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("pointermove", track);
+      reducedMotion.removeEventListener("change", updateMotion);
+      gl.deleteBuffer(buf);
+      gl.deleteProgram(prog);
     };
   }, []);
 
   return (
-    <div className="fixed inset-0 w-full h-full pointer-events-none z-0 overflow-hidden" aria-hidden="true">
-      <canvas
-        ref={canvasRef}
-        id="shader-canvas-ANIMATION_8"
-        className="block w-full h-full"
-        style={{ display: "block", width: "100%", height: "100%" }}
-      />
-    </div>
+    <canvas ref={canvasRef} id="kodeks-background" className="pointer-events-none fixed inset-0 -z-10 h-full w-full" aria-hidden="true" />
   );
 };

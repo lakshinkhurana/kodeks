@@ -4,180 +4,117 @@
 
 @layer base {
   html {
+    color-scheme: dark;
+    scroll-padding-top: calc(5rem + env(safe-area-inset-top, 0px));
+    @apply bg-background;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-4 outline-primary-fixed;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:has(main section:target) {
     scroll-behavior: smooth;
-    background-color: #08090d;
-    color: #e5e7eb;
-    overflow-x: hidden;
-  }
-  body {
-    margin: 0;
-    padding: 0;
-    min-height: 100vh;
-    overflow-x: hidden;
-    background-color: #08090d;
-    color: #e5e7eb;
-    font-family: 'Geist', sans-serif;
   }
 }
 
-/* Material Symbols icon styling */
-.material-symbols-outlined {
-  font-family: 'Material Symbols Outlined', sans-serif;
-  font-weight: normal;
-  font-style: normal;
-  font-size: 20px;
-  line-height: 1;
-  letter-spacing: normal;
-  text-transform: none;
-  display: inline-block;
-  white-space: nowrap;
-  word-wrap: normal;
-  direction: ltr;
-  -webkit-font-feature-settings: 'liga';
-  -webkit-font-smoothing: antialiased;
-}
-
-/* Technical scrollbars */
-::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
-}
-::-webkit-scrollbar-track {
-  background: #06070a;
-}
-::-webkit-scrollbar-thumb {
-  background: #242938;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #d4ff00;
-}
-
-.scrollbar-none::-webkit-scrollbar {
+.technical-reticle {
   display: none;
 }
-.scrollbar-none {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
-}
 
-/* Custom technical reticle (pointer: fine only) */
 @media (pointer: fine) and (hover: hover) {
-  *, *::before, *::after, html, body, a, button, input, select, textarea, [role="button"], .ast-node, .interactive-btn, .interactive-link {
+  body.reticle-active:not(:has(dialog[open])),
+  body.reticle-active:not(:has(dialog[open])) * {
     cursor: none !important;
   }
-  #reticle-container {
-    pointer-events: none;
+
+  body.reticle-active:not(:has(dialog[open])) .technical-reticle {
+    display: block;
     position: fixed;
-    top: 0;
-    left: 0;
-    width: 100vw;
-    height: 100vh;
-    z-index: 99999;
-    overflow: hidden;
-  }
-  .reticle-ring-follower {
-    position: absolute;
-    top: 0;
-    left: 0;
+    inset: 0;
+    z-index: 100;
+    overflow: clip;
     pointer-events: none;
-    will-change: transform;
-    transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    color: #d4ff00;
   }
-  .reticle-core {
+
+  .reticle-trail, .reticle-dot {
     position: absolute;
+    inset: 0 auto auto 0;
+    transform: translate3d(var(--reticle-x,0px),var(--reticle-y,0px),0);
+  }
+
+  .reticle-trail {
+    transition: transform 75ms ease-out;
+  }
+
+  .reticle-dot, .reticle-trail i {
+    background: currentColor;
+  }
+
+  .reticle-dot {
     width: 6px;
     height: 6px;
-    background-color: #d4ff00;
     border-radius: 50%;
-    transform: translate(-50%, -50%);
-    box-shadow: 0 0 8px #d4ff00;
-    will-change: transform;
-    transition: opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    margin: -3px;
+    box-shadow: 0 0 8px currentColor;
   }
+
   .reticle-ring {
     position: absolute;
     width: 28px;
     height: 28px;
-    border: 1px solid rgba(212, 255, 0, 0.45);
+    transform: translate(-50%,-50%);
+    border: 1px solid #d4ff0073;
     border-radius: 50%;
-    transform: translate(-50%, -50%);
-    transition: width 0.25s cubic-bezier(0.16, 1, 0.3, 1), 
-                height 0.25s cubic-bezier(0.16, 1, 0.3, 1), 
-                border-color 0.2s ease, 
-                transform 0.2s ease,
-                border-radius 0.25s ease;
+    transition: width 150ms ease-out,height 150ms ease-out,transform 150ms ease-out,border-radius 150ms ease-out;
   }
-  .reticle-tick {
-    position: absolute;
-    background-color: #d4ff00;
-  }
-  .reticle-tick-t { top: -4px; left: 50%; width: 1px; height: 3px; transform: translateX(-50%); }
-  .reticle-tick-b { bottom: -4px; left: 50%; width: 1px; height: 3px; transform: translateX(-50%); }
-  .reticle-tick-l { left: -4px; top: 50%; width: 3px; height: 1px; transform: translateY(-50%); }
-  .reticle-tick-r { right: -4px; top: 50%; width: 3px; height: 1px; transform: translateY(-50%); }
-  .reticle-tag {
+
+  .reticle-ring i { position: absolute; }
+  .reticle-ring i:nth-child(1) { width: 1px; height: 3px; top: -4px; left: 50%; }
+  .reticle-ring i:nth-child(2) { width: 1px; height: 3px; bottom: -4px; left: 50%; }
+  .reticle-ring i:nth-child(3) { width: 3px; height: 1px; left: -4px; top: 50%; }
+  .reticle-ring i:nth-child(4) { width: 3px; height: 1px; right: -4px; top: 50%; }
+
+  .reticle-label {
     position: absolute;
     top: 18px;
     left: 18px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 8px;
-    letter-spacing: 0.15em;
-    color: #d4ff00;
-    white-space: nowrap;
-    opacity: 0;
-    transform: translateY(-2px);
-    transition: opacity 0.2s ease, transform 0.2s ease;
-    background: rgba(6, 7, 10, 0.85);
+    display: none;
     padding: 1px 4px;
-    border: 1px solid rgba(212, 255, 0, 0.3);
+    border: 1px solid currentColor;
+    background: #06070ae6;
+    font: 9px 'JetBrains Mono', monospace;
+    white-space: nowrap;
   }
 
-  /* Hover States for Reticle */
-  body.reticle-hover-interactive .reticle-ring {
+  .technical-reticle[data-mode="control"] .reticle-ring {
     width: 44px;
     height: 44px;
-    border-color: #d4ff00;
+    border-color: currentColor;
     border-radius: 4px;
-    transform: translate(-50%, -50%) rotate(45deg);
+    transform: translate(-50%,-50%) rotate(45deg);
   }
-  body.reticle-hover-interactive .reticle-tag {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  body.reticle-hover-cta .reticle-ring {
+
+  .technical-reticle[data-mode="install"] .reticle-ring {
     width: 54px;
     height: 54px;
-    border-color: #ffffff;
+    border-color: white;
     border-radius: 2px;
-    border-width: 1.5px;
-    box-shadow: 0 0 15px rgba(212, 255, 0, 0.4);
+    box-shadow: 0 0 15px #d4ff0066;
   }
-  body.reticle-hover-cta .reticle-tag {
-    opacity: 1;
-    color: #ffffff;
-    border-color: #ffffff;
+
+  .technical-reticle:is([data-mode="control"],[data-mode="install"]) .reticle-label {
+    display: block;
   }
 }
 
-@media (pointer: coarse) {
-  #reticle-container {
-    display: none !important;
-  }
-}
-
-/* Hardware accelerated layer optimizations */
-.gpu-layer {
-  transform: translate3d(0, 0, 0);
-  backface-visibility: hidden;
-  will-change: transform;
-}
-
-/* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
   }
 }

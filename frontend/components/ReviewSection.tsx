@@ -7,14 +7,10 @@ interface ReviewScenario {
   tabLabel: string;
   prNumber: string;
   filePath: string;
-  parser: string;
-  diffSummary: string;
-  confidence: string;
   title: string;
   bodyMain: ReactNode;
   bodySecondary: ReactNode;
   traceLines: Array<{ text: string; isError?: boolean; isPrimary?: boolean }>;
-  badges: string[];
   lines: Array<{
     oldLine?: number;
     newLine?: number;
@@ -27,92 +23,77 @@ interface ReviewScenario {
 const SCENARIOS: ReviewScenario[] = [
   {
     id: "socket-pool",
-    tabLabel: "PR #892 // TS_GO_CORE",
-    prNumber: "PULL REQUEST #892",
-    filePath: "src/transport/socket_pool.ts",
-    parser: "AST_PARSER: TS_GO_CORE",
-    diffSummary: "SEMANTIC_DIFF: 4 ADDS // 1 DEL",
-    confidence: "CONFIDENCE: 98.7%",
-    title: "POTENTIAL REGRESSION DETECTED",
+    tabLabel: "Socket retry",
+    prNumber: "Sample PR #892",
+    filePath: "transport/socket_pool.py",
+    title: "Retry scheduled after close",
     bodyMain: (
       <>
-        This retry path executes after{" "}
+        Scheduling a retry after{" "}
         <code className="font-label-code text-primary-fixed bg-surface-container-lowest px-1 py-0.5">
-          connection.close()
+          socket.close()
         </code>{" "}
-        has already finalized downstream file descriptors.
+        can pass a closed socket to the retry worker.
       </>
     ),
     bodySecondary: (
       <>
-        The surrounding repository context dictates that{" "}
+        The dependency graph links this change to{" "}
         <code className="font-label-code text-secondary-fixed-dim bg-surface-container-lowest px-1 py-0.5">
-          src/network/pool.ts
-        </code>{" "}
-        assumes active handle reservation until the next epoch cycle. Calling{" "}
-        <code className="font-label-code text-secondary-fixed-dim bg-surface-container-lowest px-1 py-0.5">
-          queueAsyncRetry()
-        </code>{" "}
-        post-closure triggers an unhandled rejection in{" "}
-        <code className="font-label-code text-secondary-fixed-dim bg-surface-container-lowest px-1 py-0.5">
-          src/transport/socket.ts:89
+          AsyncSocketRetry.schedule()
         </code>
-        .
+        , which expects an open socket. Pass it connection settings so the worker can open a new socket.
       </>
     ),
     traceLines: [
-      { text: "→ src/network/pool.ts:24" },
-      { text: "↳ src/transport/socket_pool.ts:145", isPrimary: true },
-      { text: "↳ src/transport/socket.ts:89 [PANIC]", isError: true },
+      { text: "→ SocketRegistry.close_all()" },
+      { text: "↳ ConnectionPool.drain():145", isPrimary: true },
+      { text: "↳ AsyncSocketRetry.schedule()", isError: true },
     ],
-    badges: ["INVARIANT BROKEN", "THREAD_UNSAFE"],
     lines: [
       {
         oldLine: 142,
         newLine: 142,
         type: "context",
-        content: "export async function drainSocket(socket: ManagedSocket): Promise<void> {",
+        content: "    async def drain(self, socket):",
       },
       {
         oldLine: 143,
         newLine: 143,
         type: "context",
-        content: "  await socket.flushBuffer();",
+        content: "        await socket.flush()",
       },
       {
         oldLine: 144,
         sign: "-",
         type: "delete",
-        content: "  await socket.terminateGraceful();",
+        content: "        await socket.close_gracefully()",
       },
       {
         newLine: 144,
         sign: "+",
         type: "add",
-        content: "  socket.connection.close();",
+        content: "        socket.close()",
       },
       {
         newLine: 145,
         sign: "+",
         type: "add",
-        content: "  this.queueAsyncRetry(socket.id);",
+        content: "        self.retry.schedule(socket)",
       },
       {
         oldLine: 145,
         newLine: 146,
         type: "context",
-        content: "}",
+        content: "        self.telemetry.report_close()",
       },
     ],
   },
   {
     id: "async-sync",
-    tabLabel: "PR #63 // SOT ASYNC SAFETY",
-    prNumber: "PULL REQUEST #63",
+    tabLabel: "Async contract",
+    prNumber: "Sample PR #63",
     filePath: "services/order_service.py",
-    parser: "AST_PARSER: PYTHON_SOT",
-    diffSummary: "SEMANTIC_DIFF: 1 ADD // CROSS-FILE CONTRACT",
-    confidence: "CONFIDENCE: 99.4%",
     title: "ASYNC/SYNC SAFETY VIOLATION",
     bodyMain: (
       <>
@@ -130,7 +111,6 @@ const SCENARIOS: ReviewScenario[] = [
       { text: "↳ services/order_service.py:109 [await compute_total...]", isPrimary: true },
       { text: "↳ runtime/asyncio:412 [TypeError: float is not awaitable]", isError: true },
     ],
-    badges: ["TYPE_ERROR_PREVENTED", "CALLEE_CONTRACT_VERIFIED"],
     lines: [
       {
         oldLine: 107,
@@ -166,12 +146,9 @@ const SCENARIOS: ReviewScenario[] = [
   },
   {
     id: "security-eval",
-    tabLabel: "PR #63 // SECURITY AUDIT",
-    prNumber: "PULL REQUEST #63",
+    tabLabel: "Unsafe evaluation",
+    prNumber: "Sample PR #63",
     filePath: "inventory/service.py",
-    parser: "AST_PARSER: PYTHON_SECURITY",
-    diffSummary: "SEMANTIC_DIFF: 3 ADDS // RCE VULNERABILITY",
-    confidence: "CONFIDENCE: 99.8%",
     title: "CRITICAL CODE EXECUTION INJECTION",
     bodyMain: (
       <>
@@ -188,7 +165,6 @@ const SCENARIOS: ReviewScenario[] = [
       { text: "↳ inventory/service.py:69 [eval(expression)]", isPrimary: true },
       { text: "↳ RCE Vulnerability [Arbitrary Bytecode Execution]", isError: true },
     ],
-    badges: ["CRITICAL_SECURITY", "RCE_BLOCKED"],
     lines: [
       {
         oldLine: 67,
@@ -225,76 +201,77 @@ const SCENARIOS: ReviewScenario[] = [
 ];
 
 export const ReviewSection: FC = () => {
-  const [activeScenarioId, setActiveScenarioId] = useState<string>("socket-pool");
+  const [activeScenarioId, setActiveScenarioId] = useState(SCENARIOS[0].id);
+  const [wrapLines, setWrapLines] = useState(true);
   const scenario = SCENARIOS.find((s) => s.id === activeScenarioId) || SCENARIOS[0];
+  const additions = scenario.lines.filter((line) => line.type === "add").length;
+  const deletions = scenario.lines.filter((line) => line.type === "delete").length;
 
   return (
     <section
       id="review"
-      className="relative w-full py-space-xl md:py-space-2xl px-4 sm:px-6 md:px-8 lg:px-gutter-desktop z-10 border-b border-outline-variant/30 bg-surface-container-lowest/80 overflow-hidden"
+      aria-labelledby="review-heading"
+      className="relative w-full py-space-xl md:py-space-2xl px-4 sm:px-6 md:px-8 lg:px-gutter-desktop z-10 border-b border-outline-variant/30 bg-surface-container-lowest/80"
     >
-      <div className="max-w-5xl mx-auto flex flex-col gap-space-xl w-full">
-        {/* Coordinate Header */}
-        <div className="flex items-center justify-between border-b border-outline-variant/30 pb-space-xs">
-          <span className="font-label-meta text-label-meta text-primary-fixed uppercase tracking-widest">
-            [AXIS // 04 — SURGICAL PR SPECIFICATION]
-          </span>
-          <span className="font-label-code text-[11px] md:text-label-code text-on-surface-variant">
-            MUTATION_TRACE // PR_HASH: 0x9CE81
-          </span>
-        </div>
+      <div className="max-w-5xl mx-auto flex flex-col gap-space-lg w-full">
+        <h2 id="review-heading" className="font-headline-lg text-3xl md:text-4xl font-bold text-primary tracking-tight">
+          Review example
+        </h2>
 
-        {/* Interactive Scenario Tabs */}
-        <div className="flex flex-wrap items-center gap-2 border-b border-outline-variant/30 pb-3">
-          <span className="font-label-meta text-[10px] text-on-surface-variant uppercase tracking-wider mr-2">
-            AUDIT CASE:
-          </span>
+        <div role="group" aria-label="Review example" className="flex flex-wrap items-center gap-2">
           {SCENARIOS.map((s) => {
             const isActive = s.id === activeScenarioId;
             return (
               <button
                 key={s.id}
                 type="button"
+                aria-pressed={isActive}
+                aria-controls="review-example-panel"
                 onClick={() => setActiveScenarioId(s.id)}
-                data-reticle={`[TRACE // ${s.id}]`}
-                className={`font-label-code text-xs px-3 py-1.5 transition-all flex items-center gap-2 border ${
+                className={`font-label-code text-sm min-h-11 px-3 py-1.5 transition-colors border ${
                   isActive
                     ? "bg-surface-container border-primary-fixed text-primary-fixed shadow-[0_0_10px_rgba(212,255,0,0.15)]"
                     : "bg-surface-container-lowest border-outline-variant/40 text-on-surface-variant hover:text-on-surface hover:border-outline"
                 }`}
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    isActive ? "bg-primary-fixed animate-ping" : "bg-outline"
-                  }`}
-                />
-                <span>{s.tabLabel}</span>
+                {s.tabLabel}
               </button>
             );
           })}
         </div>
 
-        {/* Diff Container Frame */}
-        <div className="w-full border border-outline-variant/40 bg-surface-container-low relative shadow-2xl overflow-hidden">
-          {/* Diff Header Metabar */}
+        <div id="review-example-panel" className="w-full border border-outline-variant/60 bg-surface-container-low">
           <div className="bg-surface-container px-4 md:px-space-md py-space-sm border-b border-outline-variant/30 flex flex-wrap justify-between items-center gap-space-sm">
             <div className="flex items-center gap-space-sm flex-wrap">
-              <span className="font-label-meta text-[10px] md:text-label-meta text-primary-fixed bg-surface-container-highest px-space-xs py-0.5 uppercase tracking-wider font-semibold">
+              <span className="font-label-meta text-xs text-primary-fixed bg-surface-container-highest px-space-xs py-0.5 font-semibold">
                 {scenario.prNumber}
               </span>
-              <span className="font-label-code text-xs md:text-label-code text-primary font-semibold break-all">
+              <span className="font-label-code text-xs md:text-sm text-primary font-semibold [overflow-wrap:anywhere]">
                 {scenario.filePath}
               </span>
             </div>
-            <div className="flex items-center gap-3 sm:gap-space-md font-label-code text-[10px] md:text-label-meta text-on-surface-variant flex-wrap">
-              <span>{scenario.parser}</span>
-              <span>{scenario.diffSummary}</span>
+            <div className="flex items-center gap-4 font-label-code text-xs text-secondary-fixed flex-wrap">
+              <span aria-hidden="true">+{additions} / −{deletions}</span>
+              <span className="sr-only">{additions} added, {deletions} deleted</span>
+              <label className="flex items-center gap-2 min-h-11">
+                <input
+                  type="checkbox"
+                  checked={wrapLines}
+                  onChange={(event) => setWrapLines(event.target.checked)}
+                  className="accent-primary-fixed"
+                />
+                Wrap lines
+              </label>
             </div>
           </div>
 
-          {/* Diff Split Stream */}
-          <div className="p-0 font-label-code text-xs md:text-label-code overflow-x-auto scrollbar-none w-full">
-            <div className="min-w-[560px]">
+          <div
+            role="region"
+            aria-label="Example code diff"
+            tabIndex={wrapLines ? undefined : 0}
+            className="font-label-code text-xs md:text-sm overflow-x-auto w-full focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-primary-fixed"
+          >
+            <div className={wrapLines ? "w-full" : "w-max min-w-full"}>
               {scenario.lines.map((line, idx) => {
                 const isDel = line.type === "delete";
                 const isAdd = line.type === "add";
@@ -306,14 +283,14 @@ export const ReviewSection: FC = () => {
                         ? "bg-error-container/20 border-l-2 border-error"
                         : isAdd
                         ? "bg-primary-fixed/5 border-l-2 border-primary-fixed"
-                        : "bg-surface-container-lowest/40 hover:bg-surface-container/20"
+                        : "border-l-2 border-transparent bg-surface-container-lowest/40"
                     }`}
                   >
                     <span
                       className={`w-10 sm:w-12 py-1 px-2 text-right select-none border-r border-outline-variant/20 shrink-0 ${
                         isDel
                           ? "text-error bg-error-container/30"
-                          : "text-outline-variant bg-surface-container-low/50"
+                          : "text-on-surface-variant bg-surface-container-low/50"
                       }`}
                     >
                       {line.oldLine ?? ""}
@@ -322,7 +299,7 @@ export const ReviewSection: FC = () => {
                       className={`w-10 sm:w-12 py-1 px-2 text-right select-none border-r border-outline-variant/20 shrink-0 ${
                         isAdd
                           ? "text-primary-fixed bg-primary-fixed/10"
-                          : "text-outline-variant bg-surface-container-low/50"
+                          : "text-on-surface-variant bg-surface-container-low/50"
                       }`}
                     >
                       {line.newLine ?? ""}
@@ -333,13 +310,13 @@ export const ReviewSection: FC = () => {
                           ? "text-error"
                           : isAdd
                           ? "text-primary-fixed"
-                          : "text-outline-variant"
+                          : "text-on-surface-variant"
                       }`}
                     >
                       {line.sign ?? " "}
                     </span>
-                    <span
-                      className={`py-1 px-space-sm whitespace-nowrap ${
+                    <code
+                      className={`min-w-0 py-1 px-space-sm font-label-code ${wrapLines ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${
                         isDel
                           ? "text-error line-through"
                           : isAdd
@@ -348,30 +325,26 @@ export const ReviewSection: FC = () => {
                       }`}
                     >
                       {line.content}
-                    </span>
+                    </code>
                   </div>
                 );
               })}
             </div>
           </div>
 
-          {/* Floating Algorithmic Reviewer Injection */}
           <div className="m-space-xs sm:m-space-md border border-primary-fixed bg-surface-container-highest p-space-sm sm:p-space-md relative shadow-2xl">
             <div className="flex flex-wrap items-center justify-between pb-space-xs border-b border-outline-variant/40 mb-space-sm gap-2">
               <div className="flex items-center gap-space-sm flex-wrap">
                 <span className="bg-primary-fixed text-on-primary-fixed font-label-meta px-1.5 py-0.5 font-bold uppercase tracking-wider text-[10px]">
-                  KODEKS CRITIQUE
+                  SAMPLE COMMENT
                 </span>
                 <span className="font-label-meta text-[11px] md:text-label-meta text-primary uppercase tracking-wider font-semibold">
                   {scenario.title}
                 </span>
               </div>
-              <span className="font-label-code text-[11px] text-primary-fixed font-bold shrink-0">
-                {scenario.confidence}
-              </span>
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-space-md">
-              <div className="lg:col-span-8 flex flex-col gap-space-xs">
+              <div className="lg:col-span-8 min-w-0 flex flex-col gap-space-xs [overflow-wrap:anywhere]">
                 <p className="font-body-md text-sm md:text-body-md text-primary font-medium">
                   {scenario.bodyMain}
                 </p>
@@ -380,32 +353,26 @@ export const ReviewSection: FC = () => {
                 </p>
               </div>
 
-              {/* Call Hierarchy Trace */}
               <div className="lg:col-span-4 bg-surface-container-lowest p-space-sm border border-outline-variant/30 flex flex-col justify-between gap-space-xs">
-                <span className="font-label-meta text-[10px] text-outline uppercase tracking-wider mb-space-xs">
-                  HIERARCHY TRACE
-                </span>
-                <div className="font-label-code text-[11px] flex flex-col gap-1 text-secondary-fixed">
+                <h3 className="font-label-meta text-xs text-secondary-fixed font-semibold mb-space-xs">
+                  Hierarchy trace
+                </h3>
+                <ul className="font-label-code text-xs flex flex-col gap-1 text-secondary-fixed [overflow-wrap:anywhere]">
                   {scenario.traceLines.map((trace, i) => (
-                    <span
+                    <li
                       key={i}
-                      className={`truncate ${
+                      className={
                         trace.isError
                           ? "text-error font-bold"
                           : trace.isPrimary
                           ? "text-primary"
                           : ""
-                      }`}
+                      }
                     >
                       {trace.text}
-                    </span>
+                    </li>
                   ))}
-                </div>
-                <div className="pt-space-xs border-t border-outline-variant/20 mt-space-xs flex justify-between font-label-meta text-[9px] text-primary-fixed font-semibold">
-                  {scenario.badges.map((b, i) => (
-                    <span key={i}>{b}</span>
-                  ))}
-                </div>
+                </ul>
               </div>
             </div>
           </div>

@@ -14,6 +14,8 @@ npm run start
 
 The development and production servers run at [http://localhost:3000](http://localhost:3000).
 
+GitHub Pages is built from `main` by the `Deploy Pages` workflow. Run it after CI passes to publish the static export to `/kodeks/`.
+
 ## Architecture
 
 - `app/layout.tsx`: Root layout with font imports, viewport, metadata, and dark theme defaults.
@@ -21,4 +23,4 @@ The development and production servers run at [http://localhost:3000](http://loc
 - `app/globals.css`: Global design tokens, hardware-accelerated layers, reticle styling, and scrollbars.
 - `components/`: Modular Server and Client Components (AST canvas, WebGL shader, reticle, review scenarios, and specification modal).
 - `lib/`: Reusable utilities and configuration constants.
-- `hooks/`: Client-side telemetry and mission clock hooks.
+- `hooks/`: Wheel scrolling behavior.
