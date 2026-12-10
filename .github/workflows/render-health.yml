@@ -1,0 +1,23 @@
+name: Render health check
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    if: ${{ vars.KODEKS_RENDER_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the backend health endpoint
+        env:
+          RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
+        run: |
+          body="$(curl --fail --silent --show-error --proto '=https' \
+            --connect-timeout 10 --max-time 80 --retry 2 --retry-max-time 100 \
+            --header 'Accept: application/json' "${RENDER_URL%/}/healthz")"
+          test "$body" = '{"status":"ok"}'

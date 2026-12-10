@@ -6,7 +6,7 @@ import os
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from reviewer import process_pull_request_review
 
@@ -19,6 +19,11 @@ app = FastAPI()
 @app.get("/")
 async def index():
     return FileResponse("templates/index.html")
+
+
+@app.get("/healthz")
+async def healthz():
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:
