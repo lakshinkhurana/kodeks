@@ -84,8 +84,8 @@ class SourceOfTruthStore:
         edges: list[DependencyEdge],
         regions: list[DependencyRegion],
     ) -> None:
-        """Atomic snapshot swap: cleanly replaces stale symbols, edges, and regions for repository."""
-        self.set_commit_sha(repository, commit_sha)
+        """Publish the snapshot revision after its facts have been written."""
+        self.db.repositories.delete_one({"_id": repository})
         self.db.symbols.delete_many({"repository": repository})
         self.db.edges.delete_many({"repository": repository})
         self.db.regions.delete_many({"repository": repository})
@@ -96,6 +96,10 @@ class SourceOfTruthStore:
             self.save_edges(edges)
         if regions:
             self.save_regions(regions)
+        self.set_commit_sha(repository, commit_sha)
+
+    def has_symbols(self, repository: str) -> bool:
+        return self.db.symbols.find_one({"repository": repository}, {"_id": 1}) is not None
 
     def save_symbols(self, symbols: list[SymbolFact]) -> None:
         for s in symbols:

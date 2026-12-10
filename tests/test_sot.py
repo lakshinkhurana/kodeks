@@ -160,3 +160,45 @@ class SourceOfTruthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoteArchiveTests(unittest.TestCase):
+    def run_archive(self, entries, **limits):
+        import contextlib
+        import io
+        import tarfile
+        from unittest.mock import patch
+        import httpx
+        from arch.sot import indexer
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+            for name, content, kind in entries:
+                entry = tarfile.TarInfo(name)
+                entry.type = kind
+                entry.size = len(content) if kind == tarfile.REGTYPE else 0
+                archive.addfile(entry, io.BytesIO(content) if entry.size else None)
+
+        @contextlib.contextmanager
+        def stream(*args, **kwargs):
+            with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=buf.getvalue()))) as client:
+                with client.stream("GET", "https://example.test") as response:
+                    yield response
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(httpx, "stream", stream))
+            stack.enter_context(patch.object(indexer, "index_repository", lambda root, *args, **kwargs: (root / "test.py").read_text()))
+            for key, value in limits.items():
+                stack.enter_context(patch.object(indexer, key, value))
+            return indexer.index_remote_repository_tarball("t", "o", "r")
+
+    def test_archive_and_limits(self):
+        import tarfile
+        valid = [("repo/test.py", b"def hello():\n    pass\n", tarfile.REGTYPE)]
+        self.assertIn("hello", self.run_archive(valid))
+        for entries in ([('../escape', b'x', tarfile.REGTYPE)], [('/escape', b'x', tarfile.REGTYPE)], [('repo/link', b'', tarfile.SYMTYPE)], [('repo/link', b'', tarfile.LNKTYPE)]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                self.run_archive(entries)
+        for limits in ({"MAX_ARCHIVE_BYTES": 10}, {"MAX_EXTRACTED_BYTES": 5}, {"MAX_ARCHIVE_MEMBERS": 0}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                self.run_archive(valid, **limits)

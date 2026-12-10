@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from functools import partial
 
 from anyio import to_thread
 
@@ -9,7 +10,8 @@ logger = logging.getLogger(__name__)
 
 
 class ReviewQueue:
-    def __init__(self):
+    def __init__(self, durable=None):
+        self.durable = durable
         self.queue = asyncio.Queue(maxsize=100)
         self.active = set()
         self.recent = OrderedDict()
@@ -34,11 +36,28 @@ class ReviewQueue:
             return False
         if key is not None:
             self.active.add(key)
+        if self.queue.qsize() == 80:
+            logger.warning("In-memory review queue has 80 waiting jobs")
         return True
 
     async def _worker(self):
+        prefer_durable = True
         while True:
-            function, args, key = await self.queue.get()
+            if self.durable and not self.stopping and (prefer_durable or self.queue.empty()):
+                try:
+                    job = await to_thread.run_sync(self.durable.claim, abandon_on_cancel=True)
+                except Exception as exc:
+                    logger.warning("Could not claim durable review (%s)", type(exc).__name__)
+                    job = None
+                if job:
+                    await self._run_durable(job)
+                    prefer_durable = False
+                    continue
+            try:
+                function, args, key = await asyncio.wait_for(self.queue.get(), timeout=2 if self.durable else None)
+            except asyncio.TimeoutError:
+                continue
+            prefer_durable = True
             self.running += 1
             try:
                 result = await to_thread.run_sync(function, *args, abandon_on_cancel=True)
@@ -54,13 +73,54 @@ class ReviewQueue:
                     self.active.discard(key)
                 self.queue.task_done()
 
+    async def _run_durable(self, job):
+        from reviewer import process_pull_request_review
+
+        async def renew():
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    if not await to_thread.run_sync(self.durable.renew, job):
+                        logger.error("Durable review lease lost")
+                        return
+                except Exception as exc:
+                    logger.warning("Could not renew durable review lease (%s)", type(exc).__name__)
+
+        heartbeat = asyncio.create_task(renew())
+        self.running += 1
+        result = None
+        try:
+            process = partial(
+                process_pull_request_review, *job["args"], retry_transient=True,
+                can_publish=partial(self.durable.renew, job),
+            )
+            try:
+                result = await to_thread.run_sync(process, abandon_on_cancel=True)
+            except Exception as exc:
+                logger.warning("Durable review failed (%s)", type(exc).__name__)
+            await to_thread.run_sync(self.durable.finish, job, result, abandon_on_cancel=True)
+        except Exception as exc:
+            logger.warning("Could not persist durable review completion (%s)", type(exc).__name__)
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            self.running -= 1
+
     async def stop(self):
         self.stopping = True
+
+        async def drain():
+            await self.queue.join()
+            while self.running:
+                await asyncio.sleep(.05)
+
         try:
-            await asyncio.wait_for(self.queue.join(), timeout=10)
+            await asyncio.wait_for(drain(), timeout=10)
         except asyncio.TimeoutError:
             logger.warning("Background queue did not drain before shutdown: %d jobs pending",
                            self.queue.qsize() + self.running)
         for worker in self.workers:
             worker.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
+        if self.durable:
+            self.durable.close()

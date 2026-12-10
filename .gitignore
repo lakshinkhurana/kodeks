@@ -30,5 +30,6 @@ tests/*
 !tests/*.py
 !tests/fixtures_graph/
 *.json
+!/frontend/tsconfig.json
 docker.env
 

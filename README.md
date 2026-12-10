@@ -8,6 +8,8 @@
 
 **KODEKS** is an event-driven GitHub App that conducts context-aware, automated code reviews on pull requests. Unlike traditional AI review tools that evaluate code diffs in isolation, KODEKS combines **AST-based static code analysis** with **large language models (Google Gemini)** to provide architecturally grounded feedback, automated inline GitHub comments, and maintainer notification digests.
 
+See [review data handling](docs/data-handling.md) before enabling reviews, especially for private repositories.
+
 ---
 
 ## System Architecture & Pipeline
@@ -54,10 +56,14 @@ flowchart TD
 
 ### 1. Webhook Ingestion & Cryptographic Authentication
 * **FastAPI Gateway (`main.py`):** Receives GitHub webhook events (`pull_request: opened, synchronize`). Validates payload authenticity using HMAC-SHA256 signature verification (`X-Hub-Signature-256`).
-* **Non-blocking Dispatch:** Immediately returns HTTP `202 Accepted` to satisfy GitHub's 10-second webhook deadline and dispatches review workloads to a bounded in-process queue.
+* **Non-blocking Dispatch:** Accepts verified GitHub events into the review queue before responding with HTTP `202 Accepted`.
 * **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
 
-The queue accepts up to 100 waiting jobs and runs two at a time across reviews and default-branch indexing. A full or stopping queue returns HTTP 503; redeliver the webhook later. Pending work is not durable across restarts. Shutdown waits up to 10 seconds for the queue to drain; running synchronous operations may continue during shutdown until the host terminates the process. Successful review deliveries are deduplicated briefly; failed reviews can be redelivered.
+The service runs two jobs at a time across reviews and default-branch indexing. Set `KODEKS_QUEUE_MONGODB_URI` to enable the durable review queue. It uses the URI's database, or `kodeks` by default, and stores job identifiers and status in `review_jobs`. It retries transient GitHub read and model failures up to three total attempts and retains terminal jobs for seven days. Use a dedicated database user with access to that database.
+
+Without that URI, the queue holds up to 100 waiting jobs in memory. Pending in-memory jobs can be lost on restart. A full queue or storage outage returns HTTP 503. GitHub records failed deliveries and [requires explicit redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries). Check Render logs for terminal review failures and queue warnings.
+
+Reviews post advisory comments by default. Set `KODEKS_ALLOW_BOT_APPROVALS=true` to opt into formal approvals for clean reviews with repository context. See [review data handling](docs/data-handling.md) before enabling the app on private repositories.
 
 ### 2. Static Analysis & Source of Truth (SOT)
 Generic AI reviewers hallucinate architectural impact because they only see the diff chunk. KODEKS features an **AST-driven Source of Truth (SOT) engine** (`arch/sot/`):

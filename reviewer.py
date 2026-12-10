@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -12,7 +14,10 @@ load_dotenv()
 
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
-from core.github_api import create_pr_review, fetch_pr_diff, is_current_branch_head, is_current_open_pr, post_pr_comment
+from core.github_api import (
+    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base_sha,
+    is_current_branch_head, is_transient_api_error, post_pr_comment,
+)
 from core.github_auth import get_installation_token
 
 logger = logging.getLogger(__name__)
@@ -21,6 +26,7 @@ API_KEY = os.getenv("AI_AGENT_KEY")
 URL = os.getenv("URL")
 DEFAULT_LLM_TIMEOUT = 120.0  # 2 minutes
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", str(DEFAULT_LLM_TIMEOUT)))
+MAX_MODEL_INPUT_BYTES = 64 * 1024
 
 TIMEOUT_REVIEW_BODY = (
     "### Kodeks Automated Review\n\n"
@@ -57,6 +63,7 @@ class ReviewResult:
     review_url: str | None = None
     email_sent: bool = False
     timed_out: bool = False
+    retry_after: float | None = None
 
 
 
@@ -66,11 +73,14 @@ class LLMResponseError(ValueError):
 
 def _extract_review_text(result: dict) -> str:
     try:
-        text = result["candidates"][0]["content"]["parts"][0]["text"]
+        candidate = result["candidates"][0]
+        text = candidate["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as exc:
         raise LLMResponseError("LLM response did not contain review text") from exc
     if not isinstance(text, str):
         raise LLMResponseError("LLM review text must be a string")
+    if candidate.get("finishReason", "STOP") != "STOP":
+        raise LLMResponseError("LLM review did not complete")
     return text
 
 
@@ -132,11 +142,13 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
 
     if response.status_code >= 400:
         logger.warning("LLM request returned HTTP %s", response.status_code)
+        retry_after = response.headers.get("Retry-After", "")
         return ReviewResult(
             success=False,
             error=f"LLM request failed with HTTP {response.status_code}",
             retryable=response.status_code == 429 or response.status_code >= 500,
             status_code=response.status_code,
+            retry_after=float(retry_after) if retry_after.isascii() and retry_after.isdecimal() else None,
         )
 
     try:
@@ -214,6 +226,7 @@ def _get_sot_context_unlocked(
     token: str | None = None,
     base_ref: str = "main",
     diff: str | None = None,
+    base_sha: str | None = None,
 ) -> str | None:
     """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
     try:
@@ -225,8 +238,9 @@ def _get_sot_context_unlocked(
         )
         store = sot_store or get_default_store(repository)
 
-        if bool(store.get_symbols(repository)):
-            version_sha = store.get_commit_sha(repository) or "HEAD"
+        version_sha = store.get_commit_sha(repository)
+        if (base_sha is None or version_sha == base_sha) and store.has_symbols(repository):
+            version_sha = version_sha or "HEAD"
             context = build_sot_context_prompt(repository, changed_files, store, version_sha, diff=diff)
             if context:
                 logger.info(
@@ -237,13 +251,14 @@ def _get_sot_context_unlocked(
 
         owner, repo_name = repository.split("/", 1) if "/" in repository else ("", repository)
         local_repo_dir = _resolve_local_repo_path(repo_name)
-        if local_repo_dir:
-            local_sha = _get_git_head_sha(local_repo_dir) or "HEAD"
+        local_sha = _get_git_head_sha(local_repo_dir) if local_repo_dir else None
+        if local_repo_dir and (base_sha is None or local_sha == base_sha):
+            local_sha = local_sha or "HEAD"
             logger.info("Indexing SOT for %s at %s from local checkout", repository, local_sha[:7])
             index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store)
         elif token:
             logger.info("Indexing SOT for %s from remote tarball @ %s", repository, base_ref)
-            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_ref, store=store)
+            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_sha or base_ref, store=store)
         else:
             logger.info("SOT unavailable for %s (no SOT file, local checkout, or token)", repository)
             return None
@@ -300,14 +315,45 @@ def sendRequest(
     sot_store: Any | None = None,
     base_ref: str = "main",
     check_current: bool = False,
+    retry_transient: bool = False,
+    can_publish=None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
-    def current():
-        return not check_current or is_current_open_pr(token, owner, repo, pr_number, head_sha)
-
-    if not current():
+    base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha) if check_current else None
+    if check_current and not base_sha:
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
-    diff = fetch_pr_diff(token, owner, repo, pr_number)
+
+    def current():
+        return not check_current or get_pr_base_sha(token, owner, repo, pr_number, head_sha) == base_sha
+
+    def publish_allowed():
+        return current() and (can_publish is None or can_publish())
+
+    marker = ""
+    secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
+    if retry_transient and secret:
+        identity = f"{owner.lower()}/{repo.lower()}:{pr_number}:{head_sha}"
+        digest = hmac.new(secret.encode(), identity.encode(), hashlib.sha256).hexdigest()
+        marker = f"\n\n<!-- kodeks-review:{digest} -->"
+        try:
+            previous = find_review(token, owner, repo, pr_number, head_sha, marker.strip())
+        except (httpx.HTTPError, ValueError):
+            return ReviewResult(success=False, error="Could not check for a prior review", retryable=True)
+        if previous:
+            return ReviewResult(success=True, review_url=previous)
+
+    skipped = None
+    try:
+        diff = fetch_pr_diff(token, owner, repo, pr_number)
+    except DiffLimitExceeded:
+        diff = ""
+        skipped = "Review skipped because the PR diff exceeds the download limit."
+    if not skipped and diff and len((PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
+        skipped = "Review skipped because the PR diff exceeds the model input budget."
+    if skipped:
+        if publish_allowed():
+            create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped + marker)
+        return ReviewResult(success=False, error=skipped)
     if not diff or not diff.strip():
         return ReviewResult(success=False, error="No diff to be evaluated")
 
@@ -317,12 +363,18 @@ def sendRequest(
     from core.diff_parser import changed_lines_by_file, partition_review_comments
     changed_files = list(changed_lines_by_file(diff).keys())
     if changed_files:
+        base_version = {"base_sha": base_sha} if base_sha else {}
         sot_context = _get_sot_context(
-            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff
+            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff, **base_version
         )
 
+    omitted_context = sot_context and len((sot_context + "\n\n" + PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES
+    if omitted_context:
+        sot_context = None
     result = _request_llm_review(diff, sot_context=sot_context)
-    if not current():
+    if retry_transient and result.retryable:
+        return result
+    if not publish_allowed():
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable")
     if not result.success:
         if result.timed_out:
@@ -332,17 +384,17 @@ def sendRequest(
             )
             review = create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=TIMEOUT_REVIEW_BODY,
+                body=TIMEOUT_REVIEW_BODY + marker,
                 event="COMMENT",
             )
-            if review is None and current():
+            if review is None and not retry_transient and publish_allowed():
                 review = post_pr_comment(token, owner, repo, pr_number, TIMEOUT_REVIEW_BODY)
             if review and isinstance(review, dict):
                 result.review_url = review.get("html_url")
         else:
             create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}",
+                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}" + marker,
                 event="COMMENT",
             )
         return result
@@ -350,16 +402,20 @@ def sendRequest(
     valid_comments, general_findings = partition_review_comments(result.comments, diff)
 
     body = "### Kodeks Automated Review\n\n"
+    if omitted_context:
+        body += "Repository context exceeded the input budget. This review used the PR diff only.\n\n"
+    elif not sot_context:
+        body += "Repository context was unavailable. This review used the PR diff only.\n\n"
     if general_findings:
         body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
     event = "COMMENT"
     if not result.comments:
         body += "No issues identified in the automated review."
-        if os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
+        if sot_context and os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
             event = "APPROVE"
 
     review = create_pr_review(
-        token, owner, repo, pr_number, head_sha, valid_comments, body=body, event=event
+        token, owner, repo, pr_number, head_sha, valid_comments, body=body + marker, event=event
     )
     if review is None:
         return ReviewResult(
@@ -387,17 +443,31 @@ def process_pull_request_review(
     pr_number: int,
     head_sha: str,
     base_ref: str = "main",
+    *,
+    retry_transient: bool = False,
+    can_publish=None,
 ) -> ReviewResult:
     """Background entry point for a webhook-triggered pull-request review."""
     try:
         token = get_installation_token(installation_id)
+    except httpx.HTTPError as exc:
+        logger.warning("GitHub authentication request failed (%s)", type(exc).__name__)
+        return ReviewResult(success=False, error="GitHub authentication failed",
+                            retryable=is_transient_api_error(exc))
     except Exception as exc:
         logger.exception("Failed to get installation token: %s", exc)
         return ReviewResult(success=False, error="GitHub authentication failed")
 
     recipient = resolve_notification_email(installation_id, f"{owner}/{repo}")
     try:
-        result = sendRequest(token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True)
+        result = sendRequest(
+            token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True,
+            retry_transient=retry_transient, can_publish=can_publish,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)
+        return ReviewResult(success=False, error="GitHub review preparation failed",
+                            retryable=is_transient_api_error(exc))
     except Exception as exc:
         logger.exception("Unhandled error processing review for %s/%s PR #%s: %s", owner, repo, pr_number, exc)
         return ReviewResult(success=False, error=f"Unexpected error: {exc}")
@@ -410,7 +480,7 @@ def process_pull_request_review(
             pr_number,
             len(result.comments),
         )
-    elif result.timed_out:
+    elif result.timed_out and result.review_url:
         logger.warning(
             "Review timed out for %s/%s PR #%s: user notified of delay due to heavy traffic",
             owner, repo, pr_number,

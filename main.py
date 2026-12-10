@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
+from anyio import to_thread
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -18,7 +19,15 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.review_queue = ReviewQueue()
+    uri = os.getenv("KODEKS_QUEUE_MONGODB_URI")
+    durable = None
+    if uri:
+        from core.mongo_review_queue import MongoReviewQueue
+        durable = await to_thread.run_sync(MongoReviewQueue, uri)
+        logger.info("Using durable MongoDB review queue")
+    else:
+        logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
+    app.state.review_queue = ReviewQueue(durable)
     app.state.review_queue.start()
     try:
         yield
@@ -101,10 +110,17 @@ async def webhook(request: Request):
         return {"status": "ignored"}
 
     owner, repo = full_name.split("/", 1)
-    if not request.app.state.review_queue.submit(
-        process_pull_request_review, (installation_id, owner, repo, pr_number, head_sha, base_ref),
-        key=(full_name.lower(), pr_number, head_sha),
-    ):
+    args = (installation_id, owner, repo, pr_number, head_sha, base_ref)
+    queue = request.app.state.review_queue
+    if queue.durable:
+        if queue.stopping:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        try:
+            await to_thread.run_sync(queue.durable.submit, args)
+        except Exception as exc:
+            logger.warning("Could not persist review job (%s)", type(exc).__name__)
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+    elif not queue.submit(process_pull_request_review, args, key=(full_name.lower(), pr_number, head_sha)):
         return JSONResponse({"status": "busy"}, status_code=503)
     logger.info("Accepted %s event for %s PR #%s", action, full_name, pr_number)
     return {"status": "accepted"}

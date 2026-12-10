@@ -128,7 +128,7 @@ export const SpecificationModal: FC<SpecificationModalProps> = ({ isOpen, onClos
             <div className="font-label-code text-xs bg-surface-container-lowest p-3 border border-outline-variant/30 space-y-1">
               <div>→ <span className="text-primary font-bold">pull_request.opened</span>: Enqueues base SOT projection, fetches diff, performs cross-graph review.</div>
               <div>→ <span className="text-primary font-bold">pull_request.synchronize</span>: Evaluates updated commit, drops resolved findings, flags new diff deltas.</div>
-              <div>→ <span className="text-primary-fixed font-bold">APPROVAL TRANSITION</span>: Issues official GitHub APPROVE when clean commit is verified.</div>
+              <div>→ <span className="text-primary-fixed font-bold">REVIEW STATUS</span>: Posts an advisory review. Formal approval is optional.</div>
             </div>
           </div>
         </div>

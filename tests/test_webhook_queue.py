@@ -88,13 +88,13 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_current_branch_head("token", "owner", "repo", "release/next", "new"))
 
     def test_stale_head_prevents_fetch_and_publish(self):
-        with patch("reviewer.is_current_open_pr", return_value=False), patch("reviewer.fetch_pr_diff") as fetch:
+        with patch("reviewer.get_pr_base_sha", return_value=None), patch("reviewer.fetch_pr_diff") as fetch:
             result = sendRequest("token", "owner", "repo", 1, "old", check_current=True)
         self.assertFalse(result.success)
         fetch.assert_not_called()
 
     def test_head_changes_before_publish(self):
-        with patch("reviewer.is_current_open_pr", side_effect=[True, False]), \
+        with patch("reviewer.get_pr_base_sha", side_effect=["base", None]), \
              patch("reviewer.fetch_pr_diff", return_value="diff"), \
              patch("reviewer._request_llm_review", return_value=ReviewResult(success=True)), \
              patch("reviewer.create_pr_review") as publish:

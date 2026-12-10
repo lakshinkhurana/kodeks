@@ -52,7 +52,7 @@ class ReviewerParsingTests(unittest.TestCase):
 
     def test_clean_review_is_comment_only_unless_opted_in(self):
         with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
-            "reviewer._get_sot_context", return_value=None
+            "reviewer._get_sot_context", return_value="repository context"
         ), patch("reviewer._request_llm_review", return_value=ReviewResult(success=True)), patch(
             "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
         ) as publish, patch.dict(os.environ, {"KODEKS_ALLOW_BOT_APPROVALS": "false"}):
@@ -60,7 +60,51 @@ class ReviewerParsingTests(unittest.TestCase):
             self.assertEqual(publish.call_args.kwargs["event"], "COMMENT")
             with patch.dict(os.environ, {"KODEKS_ALLOW_BOT_APPROVALS": "true"}):
                 sendRequest("token", "owner", "repo", 1, "sha")
-            self.assertEqual(publish.call_args.kwargs["event"], "APPROVE")
+                self.assertEqual(publish.call_args.kwargs["event"], "APPROVE")
+                with patch("reviewer._get_sot_context", return_value=None):
+                    sendRequest("token", "owner", "repo", 1, "sha")
+                self.assertEqual(publish.call_args.kwargs["event"], "COMMENT")
+
+    def test_transient_github_read_failure_can_be_retried(self):
+        import httpx
+        from reviewer import process_pull_request_review
+
+        with patch("reviewer.get_installation_token", return_value="token"), patch(
+            "reviewer.get_pr_base_sha", side_effect=httpx.ConnectError("offline")
+        ), patch("reviewer.create_pr_review") as publish:
+            result = process_pull_request_review(1, "owner", "repo", 1, "sha", retry_transient=True)
+        self.assertTrue(result.retryable)
+        publish.assert_not_called()
+
+    def test_large_diff_is_skipped_with_an_advisory_comment(self):
+        from core.github_api import DiffLimitExceeded
+
+        with patch("reviewer.fetch_pr_diff", side_effect=DiffLimitExceeded("too large")), patch(
+            "reviewer._request_llm_review"
+        ) as model, patch("reviewer.create_pr_review") as publish:
+            result = sendRequest("token", "owner", "repo", 1, "sha")
+        self.assertFalse(result.success)
+        self.assertIn("download limit", publish.call_args.kwargs["body"])
+        model.assert_not_called()
+
+    def test_durable_retry_does_not_post_a_failure(self):
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value=None
+        ), patch("reviewer._request_llm_review", return_value=ReviewResult(success=False, retryable=True)), patch(
+            "reviewer.create_pr_review"
+        ) as publish, patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": ""}):
+            result = sendRequest("token", "owner", "repo", 1, "sha", retry_transient=True)
+        self.assertTrue(result.retryable)
+        publish.assert_not_called()
+
+    def test_durable_replay_reuses_a_published_review(self):
+        with patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "test-secret"}), patch(
+            "reviewer.find_review", return_value="https://example.com/review"
+        ) as found, patch("reviewer.fetch_pr_diff") as fetch:
+            result = sendRequest("token", "owner", "repo", 1, "sha", retry_transient=True)
+        self.assertTrue(result.success)
+        self.assertTrue(found.call_args.args[-1].startswith("<!-- kodeks-review:"))
+        fetch.assert_not_called()
 
     def test_partition_review_comments_splits_inline_and_general(self):
         from core.diff_parser import partition_review_comments

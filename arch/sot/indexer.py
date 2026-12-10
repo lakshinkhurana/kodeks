@@ -50,7 +50,6 @@ def index_repository(
     root = Path(root_dir).resolve()
     target_store = store or get_default_store(repository)
     commit_sha = _resolve_commit_sha(root, commit_sha)
-    target_store.set_commit_sha(repository, commit_sha)
     files = get_python_files(root)
 
     raw_functions: list[dict[str, Any]] = []
@@ -152,6 +151,12 @@ def index_repository(
     }
 
 
+MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
+MAX_EXTRACTED_BYTES = 80 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_PYTHON_BYTES = 4 * 1024 * 1024
+
+
 def index_remote_repository_tarball(
     token: str,
     owner: str,
@@ -160,6 +165,7 @@ def index_remote_repository_tarball(
     store: SourceOfTruthStore | None = None,
 ) -> dict[str, Any]:
     """Downloads remote repository tarball to ephemeral tempdir, indexes SOT, and cleans up."""
+    import gzip
     import tarfile
     import tempfile
     import httpx
@@ -169,20 +175,76 @@ def index_remote_repository_tarball(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "identity",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     with tempfile.TemporaryDirectory(prefix=f"sot_{owner}_{repo}_") as tmpdir:
         tmp_path = Path(tmpdir)
-        with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=60.0) as resp:
-            resp.raise_for_status()
-            with tarfile.open(fileobj=resp.raw, mode="r|*") as tar:
-                try:
-                    tar.extractall(path=tmp_path, filter="data")
-                except TypeError:
-                    tar.extractall(path=tmp_path)
+        with tempfile.TemporaryFile() as archive:
+            with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=60.0) as resp:
+                resp.raise_for_status()
+                if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("Unexpected HTTP content encoding")
+                downloaded = 0
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    downloaded += len(chunk)
+                    if downloaded > MAX_ARCHIVE_BYTES or resp.num_bytes_downloaded > MAX_ARCHIVE_BYTES:
+                        raise ValueError("Archive exceeds download limit")
+                    archive.write(chunk)
+            archive.seek(0)
 
-        extracted_root = next(tmp_path.iterdir())
-        return index_repository(extracted_root, repository, commit_sha=commit_sha, store=store)
+            class BoundedReader:
+                def __init__(self, source):
+                    self.source = source
+                    self.remaining = MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES
+
+                def read(self, size):
+                    if size < 0 or size > self.remaining:
+                        raise ValueError("Archive exceeds expanded limit")
+                    data = self.source.read(size)
+                    self.remaining -= len(data)
+                    return data
+
+            root = None
+            with gzip.GzipFile(fileobj=archive) as expanded, tarfile.open(fileobj=BoundedReader(expanded), mode="r|") as tar:
+                total = 0
+                python_bytes = 0
+                for count, member in enumerate(tar, 1):
+                    path = Path(member.name)
+                    if (count > MAX_ARCHIVE_MEMBERS or path.is_absolute() or not path.parts
+                            or ".." in path.parts or "\\" in member.name
+                            or member.size < 0 or not (member.isfile() or member.isdir())):
+                        raise ValueError("Unsafe archive member")
+                    root = root or path.parts[0]
+                    if path.parts[0] != root or (len(path.parts) == 1 and not member.isdir()):
+                        raise ValueError("Archive must have one repository root")
+                    total += member.size
+                    if total > MAX_EXTRACTED_BYTES:
+                        raise ValueError("Archive exceeds extraction limit")
+                    if member.isfile() and path.suffix == ".py":
+                        python_bytes += member.size
+                        if python_bytes > MAX_PYTHON_BYTES:
+                            raise ValueError("Repository exceeds Python indexing budget")
+                    target = tmp_path / path
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        source = tar.extractfile(member)
+                        if source is None:
+                            raise ValueError("Invalid archive member")
+                        with source, target.open("wb") as dest:
+                            remaining = member.size
+                            while remaining:
+                                chunk = source.read(min(65536, remaining))
+                                if not chunk:
+                                    raise ValueError("Truncated archive member")
+                                dest.write(chunk)
+                                remaining -= len(chunk)
+
+        if not root:
+            raise ValueError("Archive is empty")
+        return index_repository(tmp_path / root, repository, commit_sha=commit_sha, store=store)
 
 
 if __name__ == "__main__":
