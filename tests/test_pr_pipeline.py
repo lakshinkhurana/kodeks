@@ -43,6 +43,25 @@ class ReviewerParsingTests(unittest.TestCase):
         )
         self.assertEqual(parsed[0]["line"], 5)
 
+    def test_rejects_invalid_findings(self):
+        from reviewer import LLMResponseError
+
+        for raw in ('[{}]', '[{"file":"a.py","line":true,"comment":"bad"}]'):
+            with self.subTest(raw=raw), self.assertRaises(LLMResponseError):
+                _parse_review_comments(raw)
+
+    def test_clean_review_is_comment_only_unless_opted_in(self):
+        with patch("reviewer.fetch_pr_diff", return_value=DIFF), patch(
+            "reviewer._get_sot_context", return_value=None
+        ), patch("reviewer._request_llm_review", return_value=ReviewResult(success=True)), patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ) as publish, patch.dict(os.environ, {"KODEKS_ALLOW_BOT_APPROVALS": "false"}):
+            sendRequest("token", "owner", "repo", 1, "sha")
+            self.assertEqual(publish.call_args.kwargs["event"], "COMMENT")
+            with patch.dict(os.environ, {"KODEKS_ALLOW_BOT_APPROVALS": "true"}):
+                sendRequest("token", "owner", "repo", 1, "sha")
+            self.assertEqual(publish.call_args.kwargs["event"], "APPROVE")
+
     def test_partition_review_comments_splits_inline_and_general(self):
         from core.diff_parser import partition_review_comments
         comments = [
@@ -170,6 +189,8 @@ class ReviewerParsingTests(unittest.TestCase):
             self.assertTrue(res.retryable)
             self.assertEqual(res.error, "LLM request timed out")
             self.assertEqual(mock_post.call_args.kwargs["timeout"], 120.0)
+            self.assertEqual(mock_post.call_args.args[0], "https://llm.example.com")
+            self.assertEqual(mock_post.call_args.kwargs["headers"]["x-goog-api-key"], "fake-key")
 
 
 class GitHubReviewTests(unittest.TestCase):

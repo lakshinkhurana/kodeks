@@ -231,7 +231,7 @@ def generate_docstrings(
     payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
     for attempt in range(max_attempts):
         try:
-            response = post_fn(f"{URL}?key={API_KEY}", headers={"Content-Type": "application/json"}, json=payload, timeout=30)
+            response = post_fn(URL, headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"}, json=payload, timeout=30)
             if (response.status_code == 429 or response.status_code >= 500) and attempt + 1 < max_attempts:
                 retry = response.headers.get("Retry-After", "") if hasattr(response, "headers") else ""
                 delay = float(retry) if str(retry).isdigit() else 2 ** attempt
@@ -245,7 +245,7 @@ def generate_docstrings(
             valid = {x["id"] for x in functions}
             return {k: v.strip() for k, v in _json(text).items() if k in valid and v.strip()}
         except Exception as exc:
-            logger.warning("Docstring generation attempt %s/%s failed: %s", attempt + 1, max_attempts, exc)
+            logger.warning("Docstring generation attempt %s/%s failed (%s)", attempt + 1, max_attempts, type(exc).__name__)
             if attempt + 1 < max_attempts:
                 sleep(2 ** attempt)
     return {}

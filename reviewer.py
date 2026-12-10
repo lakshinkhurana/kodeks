@@ -66,9 +66,12 @@ class LLMResponseError(ValueError):
 
 def _extract_review_text(result: dict) -> str:
     try:
-        return result["candidates"][0]["content"]["parts"][0]["text"]
+        text = result["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as exc:
         raise LLMResponseError("LLM response did not contain review text") from exc
+    if not isinstance(text, str):
+        raise LLMResponseError("LLM review text must be a string")
+    return text
 
 
 def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
@@ -84,8 +87,15 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
 
     if not isinstance(parsed, list):
         raise LLMResponseError("LLM review must be a JSON array")
-    if not all(isinstance(comment, dict) for comment in parsed):
-        raise LLMResponseError("LLM review contains a non-object comment")
+    for item in parsed:
+        if not isinstance(item, dict) or item.keys() != {"file", "line", "comment"}:
+            raise LLMResponseError("LLM review contains an invalid finding")
+        if not isinstance(item["file"], str) or not item["file"].strip():
+            raise LLMResponseError("LLM finding needs a file path")
+        if item["line"] is not None and (type(item["line"]) is not int or item["line"] < 0):
+            raise LLMResponseError("LLM finding has an invalid line number")
+        if not isinstance(item["comment"], str) or not item["comment"].strip():
+            raise LLMResponseError("LLM finding needs a comment")
     return parsed
 
 
@@ -102,8 +112,8 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
     payload = {"contents": [{"role": "user", "parts": [{"text": full_prompt}]}]}
     try:
         response = httpx.post(
-            f"{URL}?key={API_KEY}",
-            headers={"Content-Type": "application/json"},
+            URL,
+            headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
             json=payload,
             timeout=LLM_TIMEOUT,
         )
@@ -115,39 +125,36 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
             retryable=True,
             timed_out=True,
         )
-    except httpx.HTTPError:
-        logger.exception("LLM request failed")
+    except httpx.HTTPError as exc:
+        logger.warning("LLM request failed (%s)", type(exc).__name__)
         return ReviewResult(success=False, error="LLM request failed", retryable=True)
 
 
     if response.status_code >= 400:
-        logger.error("LLM request returned HTTP %s: %s", response.status_code, response.text)
+        logger.warning("LLM request returned HTTP %s", response.status_code)
         return ReviewResult(
             success=False,
             error=f"LLM request failed with HTTP {response.status_code}",
-            retryable=response.status_code >= 500,
+            retryable=response.status_code == 429 or response.status_code >= 500,
             status_code=response.status_code,
-            raw_response=response.text,
         )
 
     try:
         review_text = _extract_review_text(response.json())
         comments = _parse_review_comments(review_text)
-    except ValueError:
-        logger.exception("LLM response was not valid JSON")
-        return ReviewResult(
-            success=False,
-            error="LLM response was not valid JSON",
-            status_code=response.status_code,
-            raw_response=response.text,
-        )
     except LLMResponseError as exc:
-        logger.exception("LLM response was invalid: %s", exc)
+        logger.warning("Invalid LLM review: %s", exc)
         return ReviewResult(
             success=False,
             error=str(exc),
             status_code=response.status_code,
-            raw_response=response.text,
+        )
+    except ValueError:
+        logger.warning("LLM response was not valid JSON")
+        return ReviewResult(
+            success=False,
+            error="LLM response was not valid JSON",
+            status_code=response.status_code,
         )
 
     return ReviewResult(
@@ -345,11 +352,11 @@ def sendRequest(
     body = "### Kodeks Automated Review\n\n"
     if general_findings:
         body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
-    if not valid_comments and not general_findings:
-        body += "✅ No issues identified. Automated verification passed."
-        event = "APPROVE"
-    else:
-        event = "COMMENT"
+    event = "COMMENT"
+    if not result.comments:
+        body += "No issues identified in the automated review."
+        if os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
+            event = "APPROVE"
 
     review = create_pr_review(
         token, owner, repo, pr_number, head_sha, valid_comments, body=body, event=event
