@@ -9,6 +9,7 @@ const detail = Boolean(owner && repo);
 const query = new URLSearchParams(location.search);
 const graph = detail && query.get("view") === "graph";
 let page = Math.max(1, parseInt(query.get("page"), 10) || 1);
+let cursor = query.get("cursor");
 let pending;
 
 function element(tag, text, className) {
@@ -165,18 +166,19 @@ function suggestion(item) {
   return article;
 }
 
-function parameters(number) {
+function parameters(anchor, number = 1) {
   const params = new URLSearchParams();
   for (const [key, value] of new FormData(filters)) {
     if (value) params.set(key, value);
   }
-  if (number > 1) params.set("page", number);
+  if (anchor) params.set("cursor", anchor);
+  else if (number > 1) params.set("page", number);
   return params;
 }
 
-function suggestions({items, total, per_page}) {
+function suggestions({items, total, previous_cursor, next_cursor}) {
   if (!items.length) {
-    if (parameters(1).size || page > 1) {
+    if (parameters().size || page > 1) {
       message("No matching suggestions", "Try a different status or severity.", link("Show all suggestions", location.pathname, "primary"));
     } else {
       message("No suggestions yet", "Suggestions will appear here after Kodeks posts a review with findings.",
@@ -195,13 +197,11 @@ function suggestions({items, total, per_page}) {
     }
     groups.get(item.pr_number).append(suggestion(item));
   }
-  const pages = Math.ceil(total / per_page);
-  if (pages > 1) {
+  if (previous_cursor || next_cursor) {
     const nav = element("nav");
     nav.setAttribute("aria-label", "Suggestion pages");
-    nav.append(page > 1 ? link("← Previous", "?" + parameters(page - 1)) : element("span"),
-      element("span", "Page " + page + " of " + pages),
-      page < pages ? link("Next →", "?" + parameters(page + 1)) : element("span"));
+    nav.append(previous_cursor ? link("← Previous", "?" + parameters(previous_cursor)) : element("span"),
+      next_cursor ? link("Next →", "?" + parameters(next_cursor)) : element("span"));
     results.append(nav);
   }
 }
@@ -219,15 +219,16 @@ async function load(focusId) {
     if (graph) {
       url += "/" + owner + "/" + repo + "/graph";
     } else if (detail) {
-      const params = parameters(page);
+      const params = parameters(cursor, page);
       history.replaceState(null, "", location.pathname + (params.size ? "?" + params : ""));
       params.set("per_page", "30");
       url += "/" + owner + "/" + repo + "/suggestions?" + params;
     }
     const data = await request(url, {signal});
     if (signal.aborted) return;
-    if (detail && !graph && page > 1 && page > Math.ceil(data.total / data.per_page)) {
-      page = Math.max(1, Math.ceil(data.total / data.per_page));
+    if (detail && !graph && !data.items.length && (cursor || page > 1)) {
+      page = cursor?.startsWith("previous:") ? 1 : Math.max(1, Math.ceil(data.total / data.per_page));
+      cursor = null;
       return load(focusId);
     }
     results.replaceChildren();
@@ -271,6 +272,7 @@ if (detail) {
   }
   function filter() {
     page = 1;
+    cursor = null;
     load();
   }
   filters.addEventListener("change", filter);

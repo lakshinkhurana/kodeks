@@ -134,6 +134,52 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             found.append(item["id"])
         self.assertCountEqual(found, self.ids[:2])
 
+    async def suggestion_page(self, cursor=None, **params):
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await self.client.get(SUGGESTIONS, params=params)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    async def test_dismissal_does_not_skip_the_next_open_suggestion(self):
+        params = {"per_page": 2, "status": "open"}
+        first = await self.suggestion_page(**params)
+        self.assertEqual([row["id"] for row in first["items"]], self.ids[:2])
+        self.assertIsNone(first["previous_cursor"])
+        self.assertEqual((await self.update(self.ids[1], "dismissed")).status_code, 200)
+        second = await self.suggestion_page(first["next_cursor"], **params)
+        self.assertEqual([row["id"] for row in second["items"]], [self.ids[2]])
+        self.assertEqual(second["total"], 2)
+        self.assertIsNone(second["next_cursor"])
+        previous = await self.suggestion_page(second["previous_cursor"], **params)
+        self.assertEqual([row["id"] for row in previous["items"]], [self.ids[0]])
+        self.assertEqual((await self.update(self.ids[2], "dismissed")).status_code, 200)
+        empty = await self.suggestion_page(first["next_cursor"], **params)
+        self.assertEqual((empty["items"], empty["total"]), ([], 1))
+
+    async def test_insertions_and_equal_timestamps_preserve_order_in_both_directions(self):
+        stamp = datetime.now(timezone.utc)
+        self.db.suggestions.update_many({}, {"$set": {"created_at": stamp}})
+        first = await self.suggestion_page(per_page=2)
+        self.assertEqual([row["id"] for row in first["items"]], self.ids[3:1:-1])
+        new = self.db.suggestions.insert_one({"repo_id": 3, "created_at": stamp})
+        second = await self.suggestion_page(first["next_cursor"], per_page=2)
+        self.assertEqual([row["id"] for row in second["items"]], self.ids[1::-1])
+        self.assertIsNone(second["next_cursor"])
+        previous = await self.suggestion_page(second["previous_cursor"], per_page=2)
+        self.assertEqual(previous["items"], first["items"])
+        newest = await self.suggestion_page(previous["previous_cursor"], per_page=2)
+        self.assertEqual([row["id"] for row in newest["items"]], [str(new.inserted_id)])
+        self.assertIsNone(newest["previous_cursor"])
+        self.assertEqual(newest["total"], 5)
+
+    async def test_cursors_reject_invalid_or_unrelated_anchors(self):
+        for cursor in ("", "next:bad", "unknown:" + self.ids[0], "next:" + str(ObjectId()),
+                       "previous:" + self.ids[-1]):
+            with self.subTest(cursor=cursor):
+                response = await self.client.get(SUGGESTIONS, params={"cursor": cursor})
+                self.assertEqual(response.status_code, 422)
+
     async def test_revocation_blocks_reads_and_updates(self):
         self.assertEqual((await self.client.get(SUGGESTIONS)).status_code, 200)
         self.visible = False

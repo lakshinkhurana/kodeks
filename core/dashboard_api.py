@@ -118,10 +118,50 @@ def repositories(repos=Depends(_installed_repos)):
     return {"repos": sorted(result, key=lambda row: row["full_name"].lower())}
 
 
+def _boundary(item, operator):
+    return {"$or": [
+        {"created_at": {operator: item["created_at"]}},
+        {"created_at": item["created_at"], "_id": {operator: item["_id"]}},
+    ]}
+
+
+def _suggestion_page(collection, query, fields, cursor, page, per_page):
+    window = query.copy()
+    reverse = False
+    if cursor is not None:
+        direction, _, key = cursor.partition(":")
+        if direction not in ("next", "previous") or not ObjectId.is_valid(key):
+            raise HTTPException(422, "Invalid suggestion cursor")
+        # A status change can remove the anchor from the current filter.
+        anchor = collection.find_one({"repo_id": query["repo_id"], "_id": ObjectId(key)}, {"created_at": 1})
+        if not anchor:
+            raise HTTPException(422, "Invalid suggestion cursor")
+        reverse = direction == "previous"
+        window.update(_boundary(anchor, "$gt" if reverse else "$lt"))
+    order = 1 if reverse else -1
+    rows = collection.find(window, {key: 1 for key in fields}).sort([("created_at", order), ("_id", order)])
+    if cursor is None:
+        rows = rows.skip((page - 1) * per_page)
+    items = list(rows.limit(per_page + 1))
+    more = len(items) > per_page
+    if more:
+        items.pop()
+    opposite = False
+    if items and (cursor is not None or page > 1):
+        neighbor = _boundary(items[0], "$lt" if reverse else "$gt")
+        opposite = collection.find_one({**query, **neighbor}, {"_id": 1}) is not None
+    if reverse:
+        items.reverse()
+    has_previous, has_next = (more, opposite) if reverse else (opposite, more)
+    previous_cursor = f"previous:{items[0]['_id']}" if has_previous else None
+    next_cursor = f"next:{items[-1]['_id']}" if has_next else None
+    return items, previous_cursor, next_cursor
+
+
 @router.get("/repos/{owner}/{name}/suggestions")
 def suggestions(owner: str, name: str, status: Status | None = None, severity: str | None = None,
                 page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(30, ge=1, le=100),
-                repos=Depends(accessible_repos)):
+                repos=Depends(accessible_repos), cursor: str | None = None):
     query = {"repo_id": require_repo(repos, owner, name)}
     if status:
         query["status"] = status
@@ -132,13 +172,12 @@ def suggestions(owner: str, name: str, status: Status | None = None, severity: s
     collection = get_dashboard_db().suggestions
     fields = ("pr_number", "file_path", "line_start", "line_end", "severity", "title",
               "explanation", "suggested_patch", "status", "created_at", "comment_url")
-    cursor = collection.find(query, {key: 1 for key in fields}).sort([("created_at", -1), ("_id", -1)])
-    items = []
-    for item in cursor.skip((page - 1) * per_page).limit(per_page):
+    items, previous_cursor, next_cursor = _suggestion_page(collection, query, fields, cursor, page, per_page)
+    for item in items:
         item["id"] = str(item.pop("_id"))
         item["created_at"] = _iso(item["created_at"])
-        items.append(item)
-    return {"items": items, "page": page, "per_page": per_page, "total": collection.count_documents(query)}
+    return {"items": items, "page": page, "per_page": per_page, "total": collection.count_documents(query),
+            "previous_cursor": previous_cursor, "next_cursor": next_cursor}
 
 
 @router.patch("/suggestions/{suggestion_id}", dependencies=[Depends(require_session), Depends(require_same_origin)])
