@@ -7,13 +7,13 @@ import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pymongo.errors import PyMongoError
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
-from core.dashboard_auth import router as auth_router
+from core.dashboard_auth import optional_session, require_session, router as auth_router
 from core.dashboard_api import router as dashboard_api
 from arch.sot.db import DatabaseConnectionError
 from anyio import to_thread
@@ -57,6 +57,24 @@ async def database_unavailable(request: Request, exc: Exception):
 @app.get("/dashboard-assets/dashboard.css", include_in_schema=False)
 def dashboard_css():
     return FileResponse("templates/dashboard/dashboard.css")
+
+
+@app.get("/dashboard-assets/dashboard.js", dependencies=[Depends(require_session)], include_in_schema=False)
+def dashboard_js():
+    return FileResponse("templates/dashboard/dashboard.js", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/dashboard", include_in_schema=False)
+@app.get("/dashboard/{owner}/{name}", include_in_schema=False)
+def dashboard(request: Request):
+    if not optional_session(request):
+        return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+    return FileResponse("templates/dashboard/index.html", headers={
+        "Cache-Control": "private, no-store", "Referrer-Policy": "same-origin",
+        "Content-Security-Policy": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; "
+                                   "font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; "
+                                   "base-uri 'none'; form-action 'self'",
+    })
 
 
 @app.get("/")

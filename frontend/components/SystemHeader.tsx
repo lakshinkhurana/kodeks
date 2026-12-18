@@ -2,7 +2,7 @@
 
 import { useRef, type FC } from "react";
 import { GitFork } from "lucide-react";
-import { APP_NAME, GITHUB_APP_INSTALL_URL, GITHUB_REPO_URL } from "@/lib/constants";
+import { APP_NAME, DASHBOARD_URL, GITHUB_APP_INSTALL_URL, GITHUB_REPO_URL } from "@/lib/constants";
 
 const sections = [
   ["#problem", "Context"],
@@ -31,6 +31,7 @@ export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
           onOpenSpec();
         }}>Spec</button>
       )}
+      <a href={DASHBOARD_URL} className={navItem}>Dashboard</a>
     </>
   );
 

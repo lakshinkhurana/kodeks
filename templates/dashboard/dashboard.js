@@ -1,0 +1,269 @@
+"use strict";
+
+const heading = document.querySelector("#heading");
+const filters = document.querySelector("#filters");
+const results = document.querySelector("#results");
+const notice = document.querySelector("#notice");
+const [, owner, repo] = location.pathname.split("/").filter(Boolean);
+const detail = Boolean(owner && repo);
+const query = new URLSearchParams(location.search);
+let page = Math.max(1, parseInt(query.get("page"), 10) || 1);
+let pending;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function link(label, href, className) {
+  const anchor = element("a", label, className);
+  anchor.href = href;
+  return anchor;
+}
+
+function button(label, action, className) {
+  const control = element("button", label, className);
+  control.type = "button";
+  control.addEventListener("click", action);
+  return control;
+}
+
+function timestamp(value) {
+  if (!value) return element("span", "No reviews yet");
+  const date = new Date(value);
+  const time = element("time", date.toLocaleString(undefined, {dateStyle:"medium",timeStyle:"short"}));
+  time.dateTime = date.toISOString();
+  return time;
+}
+
+async function request(url, options) {
+  const response = await fetch(url, options);
+  if (response.status === 401) {
+    location.replace("/login");
+    throw new Error("Your session expired. Returning to sign in…");
+  }
+  if (response.status === 429) {
+    const retry = response.headers.get("Retry-After");
+    const seconds = Number(retry) || Math.ceil((Date.parse(retry) - Date.now()) / 1000);
+    throw new Error("GitHub rate limit reached. " + (seconds > 0 ? "Retry in " + seconds + " seconds." : "Try again later."));
+  }
+  if (response.status === 403 || response.status === 404) {
+    throw new Error("Check your GitHub access and the Kodeks installation.");
+  }
+  if (!response.ok) throw new Error("The service is unavailable. Try again shortly.");
+  return response.json();
+}
+
+function message(title, description, control) {
+  const section = element("section", null, "message");
+  section.append(element("h2", title), element("p", description), control);
+  results.append(section);
+}
+
+function repositories(repos) {
+  if (!repos.length) {
+    message("No repositories yet", "Install Kodeks on a GitHub repository to start reviewing pull requests.",
+      link("Install Kodeks ↗", "https://github.com/apps/kodeksByLakshin", "primary"));
+    return;
+  }
+  const columns = element("div", null, "column-labels");
+  columns.append(element("span", "Repository"), element("span", "Open fixes"), element("span", "Last review"));
+  results.append(columns);
+  for (const {full_name, open_count, last_review_at} of repos) {
+    const [org, name] = full_name.split("/");
+    const row = link("", "/dashboard/" + encodeURIComponent(org) + "/" + encodeURIComponent(name), "repo");
+    const title = element("span", null, "repo-name");
+    title.append(element("span", org + " / ", "owner"), name);
+    const count = element("span", open_count, open_count ? "count active" : "count");
+    count.append(element("span", open_count === 1 ? " open fix" : " open fixes", "mobile"));
+    const reviewed = element("span", null, "date");
+    if (last_review_at) reviewed.append(element("span", "Reviewed ", "mobile"));
+    reviewed.append(timestamp(last_review_at));
+    row.setAttribute("aria-label", full_name + ", " + count.textContent + ", " + reviewed.textContent);
+    row.append(title, count, reviewed, element("span", "→", "arrow"));
+    results.append(row);
+  }
+}
+
+function patchView(patch) {
+  const details = element("details");
+  details.open = true;
+  const pre = element("pre");
+  pre.tabIndex = 0;
+  pre.setAttribute("aria-label", "Suggested patch");
+  const code = element("code");
+  for (const line of patch.trimEnd().split("\n")) {
+    let style;
+    if (line.startsWith("@@")) style = "hunk";
+    else if (line.startsWith("+")) style = "add";
+    else if (line.startsWith("-")) style = "remove";
+    code.append(element("span", line, style));
+  }
+  pre.append(code);
+  details.append(element("summary", "Suggested patch"), pre);
+  return details;
+}
+
+async function updateStatus(article, id, status) {
+  const error = article.querySelector(".failure");
+  error.textContent = "";
+  const current = document.activeElement;
+  const buttons = document.querySelectorAll("#results button");
+  filters.inert = true;
+  for (const control of buttons) control.disabled = true;
+  try {
+    await request("/api/suggestions/" + encodeURIComponent(id), {
+      method:"PATCH",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({status})
+    });
+    await load(id);
+  } catch (exception) {
+    error.textContent = "Couldn’t update this suggestion. " + exception.message;
+  } finally {
+    filters.inert = false;
+    for (const control of buttons) control.disabled = false;
+    if (article.isConnected) current.focus();
+  }
+}
+
+function suggestion(item) {
+  const article = element("article");
+  article.id = "suggestion-" + item.id;
+  article.tabIndex = -1;
+  const meta = element("div", null, "meta");
+  meta.append(element("span", item.severity, "tag " + item.severity),
+    element("span", item.status, "state " + item.status), timestamp(item.created_at));
+  article.append(meta, element("h3", item.title));
+  if (item.file_path) {
+    let path = item.file_path;
+    if (item.line_start) path += ":" + item.line_start;
+    if (item.line_end && item.line_end !== item.line_start) path += "–" + item.line_end;
+    article.append(element("p", path, "path"));
+  }
+  if (item.explanation !== item.title) article.append(element("p", item.explanation, "explanation"));
+  if (item.suggested_patch) article.append(patchView(item.suggested_patch));
+  const actions = element("div", null, "actions");
+  if (/^https:\/\/github\.com\//i.test(item.comment_url)) {
+    const github = link("View on GitHub ↗", item.comment_url, "external");
+    github.target = "_blank";
+    github.rel = "noopener noreferrer";
+    actions.append(github);
+  }
+  if (item.status === "open") {
+    actions.append(button("Mark applied", () => updateStatus(article, item.id, "applied"), "primary"),
+      button("Dismiss", () => updateStatus(article, item.id, "dismissed")));
+  } else {
+    actions.append(button("Reopen", () => updateStatus(article, item.id, "open")));
+  }
+  const error = element("p", null, "failure");
+  error.setAttribute("role", "alert");
+  article.append(actions, error);
+  return article;
+}
+
+function parameters(number) {
+  const params = new URLSearchParams();
+  for (const [key, value] of new FormData(filters)) {
+    if (value) params.set(key, value);
+  }
+  if (number > 1) params.set("page", number);
+  return params;
+}
+
+function suggestions({items, total, per_page}) {
+  if (!items.length) {
+    if (parameters(1).size || page > 1) {
+      message("No matching suggestions", "Try a different status or severity.", link("Show all suggestions", location.pathname, "primary"));
+    } else {
+      message("No suggestions yet", "Suggestions will appear here after Kodeks posts a review with findings.",
+        link("Back to repositories", "/dashboard", "primary"));
+    }
+    return;
+  }
+  notice.textContent = total + (total === 1 ? " suggestion" : " suggestions");
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.pr_number)) {
+      const group = element("section", null, "group");
+      group.append(element("h2", "Pull request #" + item.pr_number));
+      groups.set(item.pr_number, group);
+      results.append(group);
+    }
+    groups.get(item.pr_number).append(suggestion(item));
+  }
+  const pages = Math.ceil(total / per_page);
+  if (pages > 1) {
+    const nav = element("nav");
+    nav.setAttribute("aria-label", "Suggestion pages");
+    nav.append(page > 1 ? link("← Previous", "?" + parameters(page - 1)) : element("span"),
+      element("span", "Page " + page + " of " + pages),
+      page < pages ? link("Next →", "?" + parameters(page + 1)) : element("span"));
+    results.append(nav);
+  }
+}
+
+async function load(focusId) {
+  pending?.abort();
+  pending = new AbortController();
+  const {signal} = pending;
+  const resource = detail ? "suggestions" : "repositories";
+  notice.textContent = "Loading " + resource + "…";
+  results.setAttribute("aria-busy", "true");
+  results.inert = true;
+  try {
+    let url = "/api/repos";
+    if (detail) {
+      const params = parameters(page);
+      history.replaceState(null, "", location.pathname + (params.size ? "?" + params : ""));
+      params.set("per_page", "30");
+      url += "/" + owner + "/" + repo + "/suggestions?" + params;
+    }
+    const data = await request(url, {signal});
+    if (signal.aborted) return;
+    if (detail && page > 1 && page > Math.ceil(data.total / data.per_page)) {
+      page = Math.max(1, Math.ceil(data.total / data.per_page));
+      return load(focusId);
+    }
+    results.replaceChildren();
+    notice.textContent = "";
+    if (detail) suggestions(data);
+    else repositories(data.repos);
+  } catch (error) {
+    if (signal.aborted) return;
+    results.replaceChildren();
+    notice.textContent = "";
+    message("Couldn’t load " + resource, error.message, button("Try again", () => load(), "primary"));
+    results.firstElementChild.setAttribute("role", "alert");
+  } finally {
+    if (!signal.aborted) {
+      results.removeAttribute("aria-busy");
+      results.inert = false;
+      if (focusId) (document.getElementById("suggestion-" + focusId) || heading).focus();
+    }
+  }
+}
+
+if (detail) {
+  const name = decodeURIComponent(owner) + " / " + decodeURIComponent(repo);
+  document.title = name + " · Kodeks";
+  heading.textContent = name;
+  document.querySelector("#back").hidden = false;
+  filters.hidden = false;
+  for (const select of filters.querySelectorAll("select")) {
+    select.value = query.get(select.name) || "";
+    if (select.selectedIndex < 0) select.value = "";
+  }
+  function filter() {
+    page = 1;
+    load();
+  }
+  filters.addEventListener("change", filter);
+  filters.addEventListener("reset", () => setTimeout(filter, 0));
+}
+window.addEventListener("pageshow", event => {
+  if (event.persisted) location.reload();
+});
+load();

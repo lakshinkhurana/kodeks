@@ -125,6 +125,21 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(path)).status_code, 401)
         self.assertEqual((await self.update(self.ids[0])).status_code, 401)
 
+    async def test_dashboard_pages_are_private(self):
+        paths = ["/dashboard", "/dashboard/org/project"]
+        for path in paths:
+            page = await self.client.get(path)
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("no-store", page.headers["cache-control"])
+            self.assertNotIn("test-user-token", page.text)
+        self.client.cookies.clear()
+        for path in paths:
+            redirect = await self.client.get(path)
+            self.assertEqual(redirect.status_code, 303)
+            self.assertEqual(redirect.headers["location"], "/login")
+        self.assertEqual((await self.client.get("/dashboard-assets/dashboard.js")).status_code, 401)
+        self.assertEqual((await self.client.get("/login")).status_code, 200)
+
     async def test_rate_limit_preserves_session_and_expired_token_invalidates_it(self):
         self.error = httpx.Response(403, headers={"Retry-After": "24"})
         response = await self.client.get(SUGGESTIONS)
