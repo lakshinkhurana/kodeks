@@ -65,10 +65,10 @@ class SourceOfTruthStore:
         self.db = db if db is not None else get_db()
         # storage_path is deprecated and retained only for backward-compatible call signatures
 
-    def set_commit_sha(self, repository: str, commit_sha: str) -> None:
+    def set_commit_sha(self, repository: str, commit_sha: str, repo_id: int | None = None) -> None:
         self.db.repositories.replace_one(
             {"_id": repository},
-            {"_id": repository, "repository": repository, "commit_sha": commit_sha},
+            {"_id": repository, "repository": repository, "commit_sha": commit_sha, "repo_id": repo_id},
             upsert=True,
         )
 
@@ -83,6 +83,7 @@ class SourceOfTruthStore:
         symbols: list[SymbolFact],
         edges: list[DependencyEdge],
         regions: list[DependencyRegion],
+        repo_id: int | None = None,
     ) -> None:
         """Publish the snapshot revision after its facts have been written."""
         self.db.repositories.delete_one({"_id": repository})
@@ -96,7 +97,7 @@ class SourceOfTruthStore:
             self.save_edges(edges)
         if regions:
             self.save_regions(regions)
-        self.set_commit_sha(repository, commit_sha)
+        self.set_commit_sha(repository, commit_sha, repo_id)
 
     def has_symbols(self, repository: str) -> bool:
         return self.db.symbols.find_one({"repository": repository}, {"_id": 1}) is not None

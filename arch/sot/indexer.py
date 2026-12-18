@@ -45,6 +45,7 @@ def index_repository(
     repository: str,
     commit_sha: str = "HEAD",
     store: SourceOfTruthStore | None = None,
+    repo_id: int | None = None,
 ) -> dict[str, Any]:
     """Indexes AST facts, call edges, and dependency regions into the Source of Truth."""
     root = Path(root_dir).resolve()
@@ -126,7 +127,7 @@ def index_repository(
         )
         regions.append(region)
 
-    target_store.replace_snapshot(repository, commit_sha, symbol_facts, edges, regions)
+    target_store.replace_snapshot(repository, commit_sha, symbol_facts, edges, regions, repo_id)
 
     from arch.sot.verifier import record_candidate_hypothesis
     if symbol_facts:
@@ -163,6 +164,7 @@ def index_remote_repository_tarball(
     repo: str,
     commit_sha: str = "HEAD",
     store: SourceOfTruthStore | None = None,
+    repo_id: int | None = None,
 ) -> dict[str, Any]:
     """Downloads remote repository tarball to ephemeral tempdir, indexes SOT, and cleans up."""
     import gzip
@@ -244,7 +246,7 @@ def index_remote_repository_tarball(
 
         if not root:
             raise ValueError("Archive is empty")
-        return index_repository(tmp_path / root, repository, commit_sha=commit_sha, store=store)
+        return index_repository(tmp_path / root, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
 
 
 if __name__ == "__main__":

@@ -237,6 +237,7 @@ def _get_sot_context_unlocked(
     base_ref: str = "main",
     diff: str | None = None,
     base_sha: str | None = None,
+    repo_id: int | None = None,
 ) -> str | None:
     """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
     try:
@@ -265,10 +266,11 @@ def _get_sot_context_unlocked(
         if local_repo_dir and (base_sha is None or local_sha == base_sha):
             local_sha = local_sha or "HEAD"
             logger.info("Indexing SOT for %s at %s from local checkout", repository, local_sha[:7])
-            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store)
+            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store, repo_id=repo_id)
         elif token:
             logger.info("Indexing SOT for %s from remote tarball @ %s", repository, base_ref)
-            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_sha or base_ref, store=store)
+            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_sha or base_ref,
+                                            store=store, repo_id=repo_id)
         else:
             logger.info("SOT unavailable for %s (no SOT file, local checkout, or token)", repository)
             return None
@@ -298,6 +300,7 @@ def process_push_indexing(
     repo: str,
     commit_sha: str,
     default_branch: str | None = None,
+    repo_id: int | None = None,
 ) -> None:
     """Indexes SOT on push to the repository default branch."""
     repository = f"{owner}/{repo}"
@@ -311,10 +314,10 @@ def process_push_indexing(
             store = get_default_store(repository)
             local_repo_dir = _resolve_local_repo_path(repo)
             if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
-                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
+                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
             else:
                 token = token or get_installation_token(installation_id)
-                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
+                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store, repo_id=repo_id)
             logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
         logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
@@ -383,6 +386,8 @@ def sendRequest(
     changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
     if changed_files:
         base_version = {"base_sha": base_sha} if base_sha else {}
+        if repo_id is not None:
+            base_version["repo_id"] = repo_id
         sot_context = _get_sot_context(
             repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff, **base_version
         )
