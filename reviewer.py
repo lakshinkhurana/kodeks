@@ -15,11 +15,12 @@ load_dotenv()
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import (
-    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base_sha,
+    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base, get_pr_base_sha,
     is_current_branch_head, is_transient_api_error, post_pr_comment,
 )
 from core.github_auth import get_installation_token
 from core.dashboard_store import SEVERITIES, record_published_review
+from core import review_sync
 
 logger = logging.getLogger(__name__)
 
@@ -336,9 +337,21 @@ def sendRequest(
     retry_transient: bool = False,
     can_publish=None,
     repo_id: int | None = None,
+    installation_id: int | None = None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
-    base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha) if check_current else None
+    sync_enabled = installation_id is not None and review_sync.configured()
+    base_sha = None
+    if check_current and sync_enabled and not repo_id:
+        # Jobs queued before repository IDs were recorded still carry the PR number.
+        base = get_pr_base(token, owner, repo, pr_number, head_sha)
+        if base:
+            base_sha = base["sha"]
+            repo_id = (base.get("repo") or {}).get("id")
+            if not repo_id:
+                return ReviewResult(success=False, error="Missing GitHub repository ID", retryable=True)
+    elif check_current:
+        base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha)
     if check_current and not base_sha:
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
 
@@ -441,6 +454,15 @@ def sendRequest(
         if sot_context and os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
             event = "APPROVE"
 
+    pending = None
+    if sync_enabled and repo_id:
+        try:
+            pending = review_sync.stage_review(installation_id, repo_id, repository, pr_number, head_sha, published)
+        except Exception as exc:
+            logger.warning("Could not stage review for %s (%s)", repository, type(exc).__name__)
+            return ReviewResult(success=False, error="Dashboard storage unavailable", retryable=True)
+        marker += "\n\n" + pending["marker"]
+
     review = create_pr_review(
         token, owner, repo, pr_number, head_sha, valid_comments, body=body + marker, event=event
     )
@@ -451,7 +473,13 @@ def sendRequest(
             comments=valid_comments,
         )
 
-    record_published_review(token, repo_id, repository, pr_number, review, published)
+    if pending:
+        try:
+            review_sync.finish_review(token, pending, review)
+        except Exception as exc:
+            logger.warning("Dashboard sync deferred for %s (%s)", pending["_id"], type(exc).__name__)
+    else:
+        record_published_review(token, repo_id, repository, pr_number, review, published)
     result.comments = valid_comments
     result.review_url = review.get("html_url") if isinstance(review, dict) else None
     result.email_sent = send_review_email(
@@ -491,7 +519,7 @@ def process_pull_request_review(
     try:
         result = sendRequest(
             token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True,
-            retry_transient=retry_transient, can_publish=can_publish, repo_id=repo_id,
+            retry_transient=retry_transient, can_publish=can_publish, repo_id=repo_id, installation_id=installation_id,
         )
     except httpx.HTTPError as exc:
         logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)

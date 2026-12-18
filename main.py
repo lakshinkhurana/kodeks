@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -13,6 +14,7 @@ from pymongo.errors import PyMongoError
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
+from core import review_sync
 from core.dashboard_auth import optional_session, require_session, router as auth_router
 from core.dashboard_api import router as dashboard_api
 from core.dashboard_graph import router as dashboard_graph
@@ -37,9 +39,13 @@ async def lifespan(app: FastAPI):
         logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
     app.state.review_queue = ReviewQueue(durable)
     app.state.review_queue.start()
+    recovery = asyncio.create_task(review_sync.recovery_loop()) if review_sync.configured() else None
     try:
         yield
     finally:
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
         await app.state.review_queue.stop()
 
 
