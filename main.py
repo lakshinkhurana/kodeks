@@ -9,9 +9,12 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
+from pymongo.errors import PyMongoError
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
+from core.dashboard_auth import router as auth_router
+from arch.sot.db import DatabaseConnectionError
 from anyio import to_thread
 
 load_dotenv()
@@ -39,6 +42,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(auth_router)
+
+
+@app.exception_handler(DatabaseConnectionError)
+@app.exception_handler(PyMongoError)
+async def database_unavailable(request: Request, exc: Exception):
+    return JSONResponse({"detail": "Database temporarily unavailable"}, status_code=503,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dashboard-assets/dashboard.css", include_in_schema=False)
+def dashboard_css():
+    return FileResponse("templates/dashboard/dashboard.css")
+
 
 @app.get("/")
 async def index():
