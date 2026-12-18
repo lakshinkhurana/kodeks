@@ -155,9 +155,22 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_anonymous_requests_require_sign_in(self):
         self.client.cookies.clear()
-        for path in ("/api/session", "/api/repos", SUGGESTIONS):
+        for path in ("/api/session", "/api/repos", SUGGESTIONS, "/api/repos/org/project/graph", "/dashboard-assets/graph.js"):
             self.assertEqual((await self.client.get(path)).status_code, 401)
         self.assertEqual((await self.update(self.ids[0])).status_code, 401)
+
+    async def test_graph_rechecks_access_before_reading_symbols(self):
+        path = "/api/repos/org/project/graph"
+        with patch("core.dashboard_graph.get_db", return_value=self.db) as lookup:
+            self.visible = False
+            self.assertEqual((await self.client.get(path)).status_code, 404)
+            lookup.assert_not_called()
+            self.visible = True
+            self.db.repositories.insert_one({"_id": "Org/Project", "commit_sha": "abc", "repo_id": 3})
+            result = await self.client.get(path)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["commit_sha"], "abc")
+            self.assertIn("no-store", result.headers["cache-control"])
 
     async def test_dashboard_pages_are_private(self):
         paths = ["/dashboard", "/dashboard/org/project"]

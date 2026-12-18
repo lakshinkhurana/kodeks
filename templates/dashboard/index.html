@@ -14,12 +14,19 @@
   <header>
     <div class="wrap bar">
       <a class="brand" href="/dashboard" aria-label="Kodeks repositories">KODEKS</a>
-      <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
+      <form class="account" method="post" action="/logout">
+        <span id="login"></span>
+        <button class="quiet">Sign out</button>
+      </form>
     </div>
   </header>
   <main class="wrap">
     <a id="back" href="/dashboard" hidden>← Repositories</a>
     <h1 id="heading" tabindex="-1">Repositories</h1>
+    <nav id="views" hidden aria-label="Repository views">
+      <a id="fixes-view">Suggestions</a>
+      <a id="graph-view">Function graph</a>
+    </nav>
     <form id="filters" hidden>
       <label>Status
         <select name="status">

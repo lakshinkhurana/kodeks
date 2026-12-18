@@ -15,6 +15,7 @@ from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
 from core.dashboard_auth import optional_session, require_session, router as auth_router
 from core.dashboard_api import router as dashboard_api
+from core.dashboard_graph import router as dashboard_graph
 from arch.sot.db import DatabaseConnectionError
 from anyio import to_thread
 
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(dashboard_api)
+app.include_router(dashboard_graph)
 
 
 @app.exception_handler(DatabaseConnectionError)
@@ -62,6 +64,11 @@ def dashboard_css():
 @app.get("/dashboard-assets/dashboard.js", dependencies=[Depends(require_session)], include_in_schema=False)
 def dashboard_js():
     return FileResponse("templates/dashboard/dashboard.js", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/dashboard-assets/graph.js", dependencies=[Depends(require_session)], include_in_schema=False)
+def graph_js():
+    return FileResponse("templates/dashboard/graph.js", headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/dashboard", include_in_schema=False)
@@ -144,7 +151,8 @@ async def webhook(request: Request):
                 owner, repo = full_name.split("/", 1)
                 from reviewer import process_push_indexing
                 if not request.app.state.review_queue.submit(
-                    process_push_indexing, (installation_id, owner, repo, after_sha, default_branch)
+                    process_push_indexing, (installation_id, owner, repo, after_sha, default_branch,
+                                            payload["repository"].get("id"))
                 ):
                     return JSONResponse({"status": "busy"}, status_code=503)
                 logger.info("Accepted push on %s for %s @ %s", default_branch, full_name, after_sha[:7])

@@ -7,6 +7,7 @@ const notice = document.querySelector("#notice");
 const [, owner, repo] = location.pathname.split("/").filter(Boolean);
 const detail = Boolean(owner && repo);
 const query = new URLSearchParams(location.search);
+const graph = detail && query.get("view") === "graph";
 let page = Math.max(1, parseInt(query.get("page"), 10) || 1);
 let pending;
 
@@ -209,13 +210,15 @@ async function load(focusId) {
   pending?.abort();
   pending = new AbortController();
   const {signal} = pending;
-  const resource = detail ? "suggestions" : "repositories";
+  const resource = graph ? "function graph" : detail ? "suggestions" : "repositories";
   notice.textContent = "Loading " + resource + "…";
   results.setAttribute("aria-busy", "true");
   results.inert = true;
   try {
     let url = "/api/repos";
-    if (detail) {
+    if (graph) {
+      url += "/" + owner + "/" + repo + "/graph";
+    } else if (detail) {
       const params = parameters(page);
       history.replaceState(null, "", location.pathname + (params.size ? "?" + params : ""));
       params.set("per_page", "30");
@@ -223,14 +226,20 @@ async function load(focusId) {
     }
     const data = await request(url, {signal});
     if (signal.aborted) return;
-    if (detail && page > 1 && page > Math.ceil(data.total / data.per_page)) {
+    if (detail && !graph && page > 1 && page > Math.ceil(data.total / data.per_page)) {
       page = Math.max(1, Math.ceil(data.total / data.per_page));
       return load(focusId);
     }
     results.replaceChildren();
     notice.textContent = "";
-    if (detail) suggestions(data);
-    else repositories(data.repos);
+    if (graph) {
+      const {renderGraph} = await import("/dashboard-assets/graph.js");
+      renderGraph(results, data, owner, repo);
+    } else if (detail) {
+      suggestions(data);
+    } else {
+      repositories(data.repos);
+    }
   } catch (error) {
     if (signal.aborted) return;
     results.replaceChildren();
@@ -251,7 +260,11 @@ if (detail) {
   document.title = name + " · Kodeks";
   heading.textContent = name;
   document.querySelector("#back").hidden = false;
-  filters.hidden = false;
+  document.querySelector("#views").hidden = false;
+  document.querySelector("#fixes-view").href = location.pathname;
+  document.querySelector("#graph-view").href = location.pathname + "?view=graph";
+  document.querySelector(graph ? "#graph-view" : "#fixes-view").setAttribute("aria-current", "page");
+  filters.hidden = graph;
   for (const select of filters.querySelectorAll("select")) {
     select.value = query.get(select.name) || "";
     if (select.selectedIndex < 0) select.value = "";
@@ -266,4 +279,7 @@ if (detail) {
 window.addEventListener("pageshow", event => {
   if (event.persisted) location.reload();
 });
+request("/api/session").then(({login}) => {
+  document.querySelector("#login").textContent = "@" + login;
+}).catch(() => {});
 load();
