@@ -14,6 +14,7 @@ from pymongo.errors import PyMongoError
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
 from core.dashboard_auth import router as auth_router
+from core.dashboard_api import router as dashboard_api
 from arch.sot.db import DatabaseConnectionError
 from anyio import to_thread
 
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(dashboard_api)
 
 
 @app.exception_handler(DatabaseConnectionError)

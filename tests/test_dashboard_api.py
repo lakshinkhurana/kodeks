@@ -1,0 +1,136 @@
+import hashlib
+import os
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import httpx
+import mongomock
+from bson import ObjectId
+
+from core.dashboard_auth import SESSION
+from main import app
+
+ORIGIN = "https://kodeks.test"
+SUGGESTIONS = "/api/repos/org/project/suggestions"
+
+
+class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = mongomock.MongoClient().kodeks
+        self.error = None
+        self.visible = True
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        mocks.enter_context(patch.dict(os.environ, {"KODEKS_PUBLIC_URL": ORIGIN}))
+        for module in ("dashboard_auth", "dashboard_api"):
+            mocks.enter_context(patch(f"core.{module}.get_dashboard_db", return_value=self.db))
+        client = httpx.Client
+        mocks.enter_context(patch("core.dashboard_api.httpx.Client",
+                                  side_effect=lambda **kw: client(transport=httpx.MockTransport(self.github), **kw)))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=ORIGIN,
+                                        cookies={SESSION: "test-session"})
+        self.addAsyncCleanup(self.client.aclose)
+        now = datetime.now(timezone.utc)
+        self.db.dashboard_sessions.insert_one({
+            "_id": hashlib.sha256(b"test-session").hexdigest(), "access_token": "test-user-token",
+            "login": "user", "user_id": 9, "expires_at": now + timedelta(hours=1),
+        })
+        self.db.repos.insert_one({"_id": 3, "full_name": "Org/Project", "last_review_at": now})
+        rows = [(3, "open", "high"), (3, "open", "high"), (3, "open", "low"),
+                (3, "dismissed", "high"), (4, "open", "high")]
+        self.ids = []
+        for number, (repo, status, severity) in enumerate(rows, 1):
+            result = self.db.suggestions.insert_one({
+                "repo_id": repo, "pr_number": number, "file_path": "api.py", "line_start": 2, "line_end": 2,
+                "status": status, "severity": severity, "title": "Fix", "explanation": "Check input",
+                "suggested_patch": "-old\n+new", "created_at": now - timedelta(minutes=number),
+                "comment_url": f"https://github.com/Org/Project/pull/{number}#discussion_r123",
+            })
+            self.ids.append(str(result.inserted_id))
+
+    def github(self, request):
+        self.assertEqual(request.headers["Authorization"], "Bearer test-user-token")
+        self.assertEqual(request.url.host, "api.github.com")
+        if self.error:
+            return self.error
+        path = request.url.path
+        page = int(request.url.params["page"])
+        self.assertEqual(request.url.params["per_page"], "100")
+        if path == "/user/installations":
+            key, items = "installations", [{"id": 10}, {"id": 20}]
+        elif path == "/user/installations/10/repositories":
+            key, items = "repositories", [{"id": 1, "full_name": "user/demo"}]
+        else:
+            self.assertEqual(path, "/user/installations/20/repositories")
+            key, items = "repositories", [{"id": 2, "full_name": "Org/Docs"}]
+            if self.visible:
+                items.append({"id": 3, "full_name": "Org/Project"})
+        link = f'<https://api.github.com{path}?per_page=100&page=2>; rel="next"'
+        return httpx.Response(200, json={key: items[page-1:page], "total_count": len(items)},
+                              headers={"Link": link} if page < len(items) else {})
+
+    async def update(self, suggestion_id, status="applied", origin=ORIGIN):
+        return await self.client.patch(f"/api/suggestions/{suggestion_id}", json={"status": status},
+                                       headers={"Origin": origin})
+
+    async def test_repos_follow_both_pagination_levels_and_scope_counts(self):
+        response = await self.client.get("/api/repos")
+        self.assertEqual(response.status_code, 200)
+        repos = {r["full_name"]: r for r in response.json()["repos"]}
+        self.assertEqual(set(repos), {"user/demo", "Org/Docs", "Org/Project"})
+        self.assertEqual(repos["Org/Project"]["open_count"], 3)
+        self.assertTrue(repos["Org/Project"]["last_review_at"])
+        self.assertEqual(repos["Org/Docs"]["open_count"], 0)
+        self.assertIsNone(repos["Org/Docs"]["last_review_at"])
+        self.assertNotIn("test-user-token", response.text)
+
+    async def test_suggestions_filter_and_paginate_case_insensitively_matched_repo(self):
+        found = []
+        for page in (1, 2):
+            params = {"page": page, "per_page": 1, "status": "open", "severity": "high"}
+            response = await self.client.get(SUGGESTIONS, params=params)
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertEqual((data["page"], data["per_page"], data["total"]), (page, 1, 2))
+            self.assertEqual(len(data["items"]), 1)
+            item = data["items"][0]
+            self.assertEqual(item["suggested_patch"], "-old\n+new")
+            found.append(item["id"])
+        self.assertCountEqual(found, self.ids[:2])
+
+    async def test_revocation_blocks_reads_and_updates(self):
+        self.assertEqual((await self.client.get(SUGGESTIONS)).status_code, 200)
+        self.visible = False
+        for path in (SUGGESTIONS, "/api/repos/unknown/project/suggestions"):
+            self.assertEqual((await self.client.get(path)).status_code, 404)
+        for key in (self.ids[0], self.ids[-1], str(ObjectId())):
+            self.assertEqual((await self.update(key)).status_code, 404)
+        self.assertEqual(self.db.suggestions.count_documents({"status": "applied"}), 0)
+
+    async def test_updates_require_same_origin_and_valid_status(self):
+        key = self.ids[0]
+        self.assertEqual((await self.update(key, origin="https://other.test")).status_code, 403)
+        self.assertEqual((await self.update(key, status="unknown")).status_code, 422)
+        for status in ("applied", "dismissed", "open"):
+            response = await self.update(key, status)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"id": key, "status": status})
+            self.assertEqual(self.db.suggestions.find_one({"_id": ObjectId(key)})["status"], status)
+
+    async def test_anonymous_requests_require_sign_in(self):
+        self.client.cookies.clear()
+        for path in ("/api/repos", SUGGESTIONS):
+            self.assertEqual((await self.client.get(path)).status_code, 401)
+        self.assertEqual((await self.update(self.ids[0])).status_code, 401)
+
+    async def test_rate_limit_preserves_session_and_expired_token_invalidates_it(self):
+        self.error = httpx.Response(403, headers={"Retry-After": "24"})
+        response = await self.client.get(SUGGESTIONS)
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["Retry-After"], "24")
+        self.assertIsNotNone(self.db.dashboard_sessions.find_one())
+        self.error = httpx.Response(401)
+        self.assertEqual((await self.client.get("/api/repos")).status_code, 401)
+        self.assertIsNone(self.db.dashboard_sessions.find_one())
