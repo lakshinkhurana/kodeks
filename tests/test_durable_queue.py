@@ -1,4 +1,5 @@
-import asyncio
+import hmac
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -66,7 +67,10 @@ class WebhookStorageTests(unittest.IsolatedAsyncioTestCase):
         app.state.review_queue = queue
         payload = {'action': 'opened', 'installation': {'id': 1}, 'repository': {'full_name': 'a/b'},
                    'pull_request': {'number': 1, 'head': {'sha': 'abc'}}}
-        with patch.dict('os.environ', {'GITHUB_WEBHOOK_SECRET': ''}):
+        body = json.dumps(payload).encode()
+        signature = 'sha256=' + hmac.digest(b'secret', body, 'sha256').hex()
+        headers = {'X-GitHub-Event': 'pull_request', 'X-Hub-Signature-256': signature}
+        with patch.dict('os.environ', {'GITHUB_WEBHOOK_SECRET': 'secret'}, clear=True):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-                response = await client.post('/webhook', json=payload, headers={'X-GitHub-Event': 'pull_request'})
+                response = await client.post('/webhook', content=body, headers=headers)
         self.assertEqual(response.status_code, 503)

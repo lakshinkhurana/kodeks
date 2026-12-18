@@ -1,4 +1,6 @@
 import asyncio
+import hmac
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -325,48 +327,35 @@ class EmailTests(unittest.TestCase):
 
 
 class PushWebhookTests(unittest.IsolatedAsyncioTestCase):
-    async def test_push_to_default_branch_enqueues_indexing(self):
+    async def post_push(self, ref):
         import httpx
         from main import app
-        import json
 
         payload = {
-            "ref": "refs/heads/main",
+            "ref": ref,
             "after": "abc456def",
             "repository": {"full_name": "owner/repo", "default_branch": "main"},
             "installation": {"id": 123},
         }
-        with patch("reviewer.process_push_indexing") as mock_index:
+        body = json.dumps(payload).encode()
+        signature = "sha256=" + hmac.digest(b"secret", body, "sha256").hex()
+        headers = {"X-GitHub-Event": "push", "X-Hub-Signature-256": signature, "Content-Type": "application/json"}
+        with patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "secret"}, clear=True):
             async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                response = await client.post(
-                    "/webhook",
-                    headers={"X-GitHub-Event": "push", "Content-Type": "application/json"},
-                    content=json.dumps(payload),
-                )
-                self.assertEqual(response.status_code, 202)
+                return await client.post("/webhook", content=body, headers=headers)
+
+    async def test_push_to_default_branch_enqueues_indexing(self):
+        with patch("reviewer.process_push_indexing") as mock_index:
+            response = await self.post_push("refs/heads/main")
+        self.assertEqual(response.status_code, 202)
         mock_index.assert_called_once_with(123, "owner", "repo", "abc456def", "main")
 
     async def test_push_to_feature_branch_is_ignored(self):
-        import httpx
-        from main import app
-        import json
-
-        payload = {
-            "ref": "refs/heads/feature-x",
-            "after": "abc456def",
-            "repository": {"full_name": "owner/repo", "default_branch": "main"},
-            "installation": {"id": 123},
-        }
         with patch("reviewer.process_push_indexing") as mock_index:
-            async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                response = await client.post(
-                    "/webhook",
-                    headers={"X-GitHub-Event": "push", "Content-Type": "application/json"},
-                    content=json.dumps(payload),
-                )
-                self.assertEqual(response.status_code, 202)
-                self.assertEqual(response.json(), {"status": "ignored"})
-                mock_index.assert_not_called()
+            response = await self.post_push("refs/heads/feature-x")
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json(), {"status": "ignored"})
+        mock_index.assert_not_called()
 
 
 if __name__ == "__main__":

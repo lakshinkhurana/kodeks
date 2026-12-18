@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not os.getenv("GITHUB_WEBHOOK_SECRET", "").strip():
+        raise RuntimeError("GITHUB_WEBHOOK_SECRET is required")
     uri = os.getenv("KODEKS_QUEUE_MONGODB_URI")
     durable = None
     if uri:
@@ -66,9 +68,9 @@ async def review_healthz(request: Request):
 
 
 def _verify_webhook_signature(body: bytes, signature_header: str | None, secret: str) -> bool:
-    if not secret:
-        return True
-    if not signature_header or not body or not signature_header.startswith("sha256="):
+    if not secret.strip() or not body or not signature_header:
+        return False
+    if not signature_header.isascii() or not signature_header.startswith("sha256="):
         return False
     expected = signature_header.removeprefix("sha256=")
     actual = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
@@ -81,7 +83,7 @@ async def webhook(request: Request):
     secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
     if not _verify_webhook_signature(body, request.headers.get("X-Hub-Signature-256"), secret):
         logger.warning("Webhook signature verification failed")
-        return {"status": "ignored"}
+        return JSONResponse({"status": "forbidden"}, status_code=403)
 
     event = request.headers.get("X-GitHub-Event")
     if event not in {"pull_request", "push"}:

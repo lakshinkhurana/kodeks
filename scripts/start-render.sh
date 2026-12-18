@@ -2,7 +2,10 @@
 set -eu
 
 : "${APP_ID:?Set APP_ID in Render}"
-: "${PRIVATE_KEY:?Set PRIVATE_KEY in Render}"
+if [ -z "${PRIVATE_KEY:-}" ] && [ ! -f "${PRIVATE_KEY_PATH:-}" ]; then
+    echo "Set PRIVATE_KEY or mount a key at PRIVATE_KEY_PATH" >&2
+    exit 1
+fi
 : "${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET in Render}"
 : "${URL:?Set URL in Render}"
 : "${AI_AGENT_KEY:?Set AI_AGENT_KEY in Render}"

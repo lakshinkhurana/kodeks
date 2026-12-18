@@ -9,11 +9,38 @@ from unittest.mock import patch
 
 import httpx
 
-from main import app
+from main import _verify_webhook_signature, app
 from reviewer import ReviewResult, sendRequest
 
 
 class QueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_webhook_secret_required_before_startup(self):
+        for env in ({}, {"GITHUB_WEBHOOK_SECRET": ""}, {"GITHUB_WEBHOOK_SECRET": " \t"}):
+            with self.subTest(env=env), patch.dict("os.environ", env, clear=True), patch("main.ReviewQueue") as queue:
+                with self.assertRaises(RuntimeError):
+                    async with app.router.lifespan_context(app):
+                        self.fail("Started without a webhook secret")
+                queue.assert_not_called()
+
+    def test_blank_secrets_never_verify(self):
+        for secret in ("", " \t"):
+            digest = hmac.digest(secret.encode(), b"{}", "sha256").hex()
+            self.assertFalse(_verify_webhook_signature(b"{}", "sha256=" + digest, secret))
+
+    async def test_rejected_webhooks_never_submit(self):
+        payload = {"action": "opened", "installation": {"id": 1}, "repository": {"full_name": "a/b"},
+                   "pull_request": {"number": 1, "head": {"sha": "abc"}}}
+        with patch.dict("os.environ", {"GITHUB_WEBHOOK_SECRET": "secret"}, clear=True):
+            async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                with patch.object(app.state.review_queue, "submit") as submit:
+                    for signature in (None, b"sha256=bad", b"sha256=" + b"0" * 64, b"sha256=\xff"):
+                        headers = {b"X-GitHub-Event": b"pull_request"}
+                        if signature is not None:
+                            headers[b"X-Hub-Signature-256"] = signature
+                        response = await client.post("/webhook", json=payload, headers=headers)
+                        self.assertEqual(response.status_code, 403)
+                    submit.assert_not_called()
+
     async def test_capacity_dedup_failure_and_health(self):
         started = threading.Event()
         release = threading.Event()
@@ -37,16 +64,15 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("simulated")
             return ReviewResult(success=True)
 
-        async def post(client, number, signature=True):
+        async def post(client, number):
             body = json.dumps({"action": "opened", "installation": {"id": 1},
                 "repository": {"full_name": "owner/repo"},
                 "pull_request": {"number": number, "head": {"sha": str(number)}}}).encode()
-            digest = hmac.new(b"secret", body, hashlib.sha256).hexdigest() if signature else "bad"
+            digest = hmac.new(b"secret", body, hashlib.sha256).hexdigest()
             return await client.post("/webhook", content=body, headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=" + digest})
 
-        with patch.dict("os.environ", {"GITHUB_WEBHOOK_SECRET": "secret"}), patch("main.process_pull_request_review", side_effect=work):
+        with patch.dict("os.environ", {"GITHUB_WEBHOOK_SECRET": "secret"}, clear=True), patch("main.process_pull_request_review", side_effect=work):
             async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                self.assertEqual((await post(client, 1, False)).json(), {"status": "ignored"})
                 self.assertEqual((await post(client, 1)).status_code, 202)
                 self.assertEqual((await post(client, 2)).status_code, 202)
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
