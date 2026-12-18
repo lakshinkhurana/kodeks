@@ -122,3 +122,34 @@ test("dragging on the canvas moves only the connected group", t => {
   assert(circles[0][0] > before[0][0] && circles[2][0] > before[2][0]);
   assert.deepEqual(circles.slice(3), before.slice(3));
 });
+
+test("asymmetric star neighbors settle with distinct displacements when dragged horizontally", () => {
+  const [root, b] = chain(2);
+  const [a] = chain(1);
+  const [c] = chain(1);
+  a.x = 60;
+  c.x = -36;
+  c.y = -48;
+  root.calls.add(a);
+  a.callers.add(root);
+  root.calls.add(c);
+  c.callers.add(root);
+  const start = [a, b, c].map(({x, y}) => ({x, y}));
+  const motion = startDrag(root, [root, a, b, c]);
+  motion.move(40, 0);
+  settle(motion);
+  const [da, db, dc] = [a, b, c].map((node, i) => [node.x - start[i].x, node.y - start[i].y]);
+  for (const [u, v] of [[da, db], [db, dc], [da, dc]]) {
+    assert(Math.hypot(u[0] - v[0], u[1] - v[1]) > .1);
+  }
+});
+
+test("moving a dragged node onto an unlinked node separates them", () => {
+  const [root] = chain(1);
+  const [other] = chain(1);
+  other.x = 40;
+  const motion = startDrag(root, [root, other]);
+  motion.move(40, 0);
+  settle(motion);
+  assert(Math.hypot(root.x - other.x, root.y - other.y) >= 12);
+});

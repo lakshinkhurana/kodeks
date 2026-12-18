@@ -37,11 +37,11 @@ function network(data) {
 }
 
 // Limit repulsion to neighboring cells so large snapshots avoid all-pairs work.
-function relax(nodes, edges, heat) {
+function nearPairs(nodes, range, visit) {
   const grid = new Map();
   for (const node of nodes) {
-    const col = Math.floor(node.x / 175);
-    const row = Math.floor(node.y / 175);
+    const col = Math.floor(node.x / range);
+    const row = Math.floor(node.y / range);
     for (let y = row - 1; y <= row + 1; y++) {
       for (let x = col - 1; x <= col + 1; x++) {
         const cell = grid.get(y * 65536 + x);
@@ -50,13 +50,7 @@ function relax(nodes, edges, heat) {
           const dx = node.x - other.x;
           const dy = node.y - other.y;
           const squared = dx * dx + dy * dy;
-          if (squared > 175 * 175) continue;
-          const distance = Math.sqrt(Math.max(1, squared));
-          const force = Math.min(8, (175 - distance) * 3 / distance) / distance;
-          node.vx += dx * force;
-          node.vy += dy * force;
-          other.vx -= dx * force;
-          other.vy -= dy * force;
+          if (squared < range * range) visit(node, other, dx, dy, Math.sqrt(squared));
         }
       }
     }
@@ -64,6 +58,17 @@ function relax(nodes, edges, heat) {
     if (!grid.has(key)) grid.set(key, []);
     grid.get(key).push(node);
   }
+}
+
+function relax(nodes, edges, heat) {
+  nearPairs(nodes, 175, (node, other, dx, dy, distance) => {
+    distance = Math.max(1, distance);
+    const force = Math.min(8, (175 - distance) * 3 / distance) / distance;
+    node.vx += dx * force;
+    node.vy += dy * force;
+    other.vx -= dx * force;
+    other.vy -= dy * force;
+  });
   for (const {from, to} of edges) {
     const dx = to.x - from.x;
     const dy = to.y - from.y;
@@ -83,37 +88,81 @@ function relax(nodes, edges, heat) {
   }
 }
 
-// Transmit the drag outwards once per function, even in recursive call graphs.
-export function startDrag(root) {
-  const seen = new Set([root]);
-  const springs = [];
-  for (const parent of seen) {
-    for (const node of [...parent.calls, ...parent.callers]) {
-      if (seen.has(node)) continue;
-      seen.add(node);
-      springs.push({node, parent, x:node.x, y:node.y, px:parent.x, py:parent.y, vx:0, vy:0});
+// A drag keeps the grabbed node pinned while every link responds to its own strain.
+export function startDrag(root, visible, clearance = 28) {
+  const group = new Set([root]);
+  for (const node of group) {
+    for (const other of node.calls) group.add(other);
+    for (const other of node.callers) group.add(other);
+  }
+  const nodes = visible || [...group];
+  const reach = Math.min(64, 1280 / Math.sqrt(nodes.length));
+  clearance = Math.min(clearance, reach / 2);
+  const links = [];
+  for (const node of nodes) {
+    node.x0 = node.x;
+    node.y0 = node.y;
+    node.vx = node.vy = 0;
+    node.mass = Math.max(1, (node.calls.size + node.callers.size) / 3);
+    for (const other of node.calls) {
+      if (other === node) continue;
+      links.push({a:node, b:other, length:Math.hypot(node.x - other.x, node.y - other.y)});
     }
   }
+
+  let idle = 0;
   return {
     move(dx, dy) {
       root.x += dx;
       root.y += dy;
+      idle = 0;
     },
     tick() {
-      let moving = false;
-      for (const spring of springs) {
-        const {node, parent, x, y, px, py} = spring;
-        const dx = parent.x - px, dy = parent.y - py;
-        // Nearby functions trail the pointer. Long drags pull the whole branch along.
-        const follow = 1 - Math.min(.42, 24 / Math.max(1, Math.hypot(dx, dy)));
-        const ax = x + dx * follow - node.x, ay = y + dy * follow - node.y;
-        spring.vx = spring.vx * .56 + ax * .19;
-        spring.vy = spring.vy * .56 + ay * .19;
-        node.x += spring.vx;
-        node.y += spring.vy;
-        if (Math.abs(ax) + Math.abs(ay) + Math.abs(spring.vx) + Math.abs(spring.vy) > .03) moving = true;
+      if (idle >= 90) return false;
+      for (const {a,b,length} of links) {
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const distance = Math.max(1, Math.hypot(dx,dy));
+        const pull = .13 * (distance - length) / distance;
+        const fx = dx * pull + .042 * (dx - (b.x0 - a.x0));
+        const fy = dy * pull + .042 * (dy - (b.y0 - a.y0));
+        a.vx += fx / a.mass;
+        a.vy += fy / a.mass;
+        b.vx -= fx / b.mass;
+        b.vy -= fy / b.mass;
       }
-      return moving;
+      let moving = false;
+      const heat = Math.min(1, (90 - idle++) / 40);
+      for (const node of nodes) {
+        if (node === root) {
+          node.vx = node.vy = 0;
+          continue;
+        }
+        node.vx = (node.vx + (node.x0 - node.x) * .023) * .73;
+        node.vy = (node.vy + (node.y0 - node.y) * .023) * .73;
+        const speed = Math.hypot(node.vx, node.vy);
+        const step = heat * Math.min(1, 22 / Math.max(1, speed));
+        node.x += step * node.vx;
+        node.y += step * node.vy;
+        if (speed > .025) moving = true;
+      }
+      // A neighboring cluster can yield without dragging the rest of the canvas.
+      nearPairs(nodes, reach, (a,b,dx,dy,distance) => {
+        if (!group.has(a) && !group.has(b)) return;
+        const ox = a.x0 - b.x0, oy = a.y0 - b.y0;
+        const gap = Math.max(clearance, Math.min(reach, Math.sqrt(ox * ox + oy * oy)));
+        if (distance >= gap) return;
+        group.add(a);
+        group.add(b);
+        if (!distance) {dx = 1; distance = 1;}
+        const push = Math.max(clearance - distance, (gap - distance) * .25 * heat) / distance;
+        const share = a === root ? 0 : b === root ? 1 : .5;
+        a.x += dx * push * share;
+        a.y += dy * push * share;
+        b.x -= dx * push * (1 - share);
+        b.y -= dy * push * (1 - share);
+        if (push * distance > .025) moving = true;
+      });
+      return moving && idle < 90;
     }
   };
 }
@@ -202,17 +251,33 @@ export function renderGraph(root, data, owner, repo) {
     const focus = drag?.node || hover || selected;
     const related = focus && new Set([...focus.calls, ...focus.callers]);
     context.clearRect(0, 0, width, height);
-    for (const {from, to} of edges) {
-      const active = focus === from || focus === to;
-      context.strokeStyle = active ? (from === focus ? "#c3df53" : "#80caff") : focus ? "#20242d" : "#3c424e";
-      context.lineWidth = active ? 1.2 : .75;
-      context.beginPath();
+    function link(from, to) {
       const x = screenX(to), y = screenY(to);
-      if (from === to) context.arc(x + size(to), y - size(to), size(to), 0, 2 * Math.PI);
-      else {
+      if (from === to) {
+        const r = size(to);
+        context.moveTo(x + 2 * r, y - r);
+        context.arc(x + r, y - r, r, 0, 2 * Math.PI);
+      } else {
         context.moveTo(screenX(from), screenY(from));
         context.lineTo(x, y);
       }
+    }
+    context.lineWidth = .75;
+    context.strokeStyle = focus ? "#20242d" : "#3c424e";
+    context.beginPath();
+    for (const {from,to} of edges) {
+      if (from !== focus && to !== focus) link(from,to);
+    }
+    context.stroke();
+    if (focus) {
+      context.lineWidth = 1.2;
+      context.strokeStyle = "#80caff";
+      context.beginPath();
+      for (const caller of focus.callers) link(caller,focus);
+      context.stroke();
+      context.strokeStyle = "#c3df53";
+      context.beginPath();
+      for (const callee of focus.calls) link(focus,callee);
       context.stroke();
     }
 
@@ -238,7 +303,7 @@ export function renderGraph(root, data, owner, repo) {
     context.font = "12px Geist, system-ui, sans-serif";
     context.textAlign = "center";
     const labels = [];
-    const candidates = focus ? [focus, ...related] : ranked;
+    const candidates = drag?.node && drag.moved ? [focus] : focus ? [focus, ...related] : ranked;
     const detail = Math.max(0, Math.log2(scale / fitScale));
     const budget = (width < 550 ? 2 : 4) + detail * 8;
     for (const node of candidates) {
@@ -374,7 +439,7 @@ export function renderGraph(root, data, owner, repo) {
     const dx = event.offsetX - drag.x, dy = event.offsetY - drag.y;
     if (!drag.moved && Math.hypot(dx, dy) < 4) return;
     if (drag.node) {
-      if (!drag.moved) motion = startDrag(drag.node);
+      if (!drag.moved) motion = startDrag(drag.node, visible, Math.min(38, Math.max(28, 10 / scale)));
       if (portrait()) motion.move(dy / scale, dx / scale);
       else motion.move(dx / scale, dy / scale);
       if (!animating) {
