@@ -39,7 +39,19 @@ def _pages(client, path, key):
         page += 1
 
 
-def accessible_repos(request: Request, response: Response, session=Depends(require_session)):
+def _installation_repos(client, installation_id):
+    path = f"/user/installations/{installation_id}/repositories"
+    try:
+        return {int(repo["id"]): (repo["full_name"], installation_id)
+                for repo in _pages(client, path, "repositories")}
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            # The installation disappeared during pagination. Discard even its earlier pages.
+            return {}
+        raise
+
+
+def _installed_repos(request: Request, response: Response, session=Depends(require_session)):
     response.headers["Cache-Control"] = "private, no-store"
     repos = {}
     try:
@@ -47,9 +59,7 @@ def accessible_repos(request: Request, response: Response, session=Depends(requi
             for install in _pages(client, "/user/installations", "installations"):
                 if install.get("suspended_at"):
                     continue
-                path = f"/user/installations/{int(install['id'])}/repositories"
-                for repo in _pages(client, path, "repositories"):
-                    repos[int(repo["id"])] = repo["full_name"]
+                repos.update(_installation_repos(client, int(install["id"])))
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 401:
             invalidate_session(request)
@@ -62,6 +72,19 @@ def accessible_repos(request: Request, response: Response, session=Depends(requi
     return repos
 
 
+def accessible_repos(request: Request, response: Response, session=Depends(require_session)):
+    installed = _installed_repos(request, response, session)
+    return {key: name for key, (name, _) in installed.items()}
+
+
+def require_repo(repos: dict[int, str], owner: str, name: str) -> int:
+    full_name = f"{owner}/{name}".lower()
+    for repo_id, value in repos.items():
+        if value.lower() == full_name:
+            return repo_id
+    raise HTTPException(404, "Repository unavailable")
+
+
 def _iso(value):
     if value is None:
         return None
@@ -70,8 +93,14 @@ def _iso(value):
     return value.isoformat()
 
 
+@router.get("/session")
+def current_session(response: Response, session=Depends(require_session)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"login": session["login"]}
+
+
 @router.get("/repos")
-def repositories(repos=Depends(accessible_repos)):
+def repositories(repos=Depends(_installed_repos)):
     if not repos:
         return {"repos": []}
     db = get_dashboard_db()
@@ -83,8 +112,9 @@ def repositories(repos=Depends(accessible_repos)):
         {"$group": {"_id": "$repo_id", "count": {"$sum": 1}}},
     ])
     opened = {row["_id"]: row["count"] for row in counts}
-    result = [{"id": key, "full_name": name, "open_count": opened.get(key, 0),
-               "last_review_at": reviewed.get(key)} for key, name in repos.items()]
+    result = [{"id": key, "full_name": name, "installation_id": installation_id,
+               "open_count": opened.get(key, 0), "last_review_at": reviewed.get(key)}
+              for key, (name, installation_id) in repos.items()]
     return {"repos": sorted(result, key=lambda row: row["full_name"].lower())}
 
 
@@ -92,11 +122,7 @@ def repositories(repos=Depends(accessible_repos)):
 def suggestions(owner: str, name: str, status: Status | None = None, severity: str | None = None,
                 page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(30, ge=1, le=100),
                 repos=Depends(accessible_repos)):
-    full_name = f"{owner}/{name}".lower()
-    repo_id = next((key for key, value in repos.items() if value.lower() == full_name), None)
-    if repo_id is None:
-        raise HTTPException(404, "Repository unavailable")
-    query = {"repo_id": repo_id}
+    query = {"repo_id": require_repo(repos, owner, name)}
     if status:
         query["status"] = status
     if severity is not None:

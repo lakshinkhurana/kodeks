@@ -20,6 +20,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = mongomock.MongoClient().kodeks
         self.error = None
+        self.page_errors = {}
         self.visible = True
         mocks = ExitStack()
         self.addCleanup(mocks.close)
@@ -58,6 +59,8 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         path = request.url.path
         page = int(request.url.params["page"])
         self.assertEqual(request.url.params["per_page"], "100")
+        if (path, page) in self.page_errors:
+            return self.page_errors[path, page]
         if path == "/user/installations":
             key, items = "installations", [{"id": 10}, {"id": 20}]
         elif path == "/user/installations/10/repositories":
@@ -80,11 +83,42 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         repos = {r["full_name"]: r for r in response.json()["repos"]}
         self.assertEqual(set(repos), {"user/demo", "Org/Docs", "Org/Project"})
+        self.assertEqual(repos["user/demo"]["installation_id"], 10)
+        self.assertEqual(repos["Org/Project"]["installation_id"], 20)
         self.assertEqual(repos["Org/Project"]["open_count"], 3)
         self.assertTrue(repos["Org/Project"]["last_review_at"])
         self.assertEqual(repos["Org/Docs"]["open_count"], 0)
         self.assertIsNone(repos["Org/Docs"]["last_review_at"])
         self.assertNotIn("test-user-token", response.text)
+
+    async def test_session_returns_only_login_without_github_lookup(self):
+        self.error = httpx.Response(503)
+        response = await self.client.get("/api/session")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"login": "user"})
+        self.assertIn("no-store", response.headers["cache-control"])
+
+    async def test_removed_installation_discards_partial_pages_and_preserves_other_repos(self):
+        self.page_errors["/user/installations/20/repositories", 2] = httpx.Response(404)
+        response = await self.client.get("/api/repos")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([repo["id"] for repo in response.json()["repos"]], [1])
+        self.assertEqual((await self.client.get("/api/repos/user/demo/suggestions")).status_code, 200)
+        self.assertEqual((await self.client.get("/api/repos/Org/Docs/suggestions")).status_code, 404)
+        self.assertEqual((await self.update(self.ids[0])).status_code, 404)
+        self.page_errors = {("/user/installations/10/repositories", 1): httpx.Response(404)}
+        self.assertEqual((await self.client.get(SUGGESTIONS)).status_code, 200)
+        self.assertEqual((await self.update(self.ids[0])).status_code, 200)
+
+    async def test_repository_page_errors_preserve_rate_limit_and_session_handling(self):
+        key = ("/user/installations/20/repositories", 2)
+        self.page_errors[key] = httpx.Response(429, headers={"Retry-After": "18"})
+        response = await self.client.get("/api/repos")
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["Retry-After"], "18")
+        self.page_errors[key] = httpx.Response(401)
+        self.assertEqual((await self.client.get("/api/repos")).status_code, 401)
+        self.assertIsNone(self.db.dashboard_sessions.find_one())
 
     async def test_suggestions_filter_and_paginate_case_insensitively_matched_repo(self):
         found = []
@@ -121,7 +155,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_anonymous_requests_require_sign_in(self):
         self.client.cookies.clear()
-        for path in ("/api/repos", SUGGESTIONS):
+        for path in ("/api/session", "/api/repos", SUGGESTIONS):
             self.assertEqual((await self.client.get(path)).status_code, 401)
         self.assertEqual((await self.update(self.ids[0])).status_code, 401)
 
