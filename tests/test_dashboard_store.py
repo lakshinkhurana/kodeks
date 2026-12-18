@@ -65,4 +65,6 @@ class DashboardStoreTests(unittest.TestCase):
         queue = MongoReviewQueue("mongodb://unused", client=self.db.client)
         args = (1, "o", "r", 3, "abc", "main", 123)
         queue.submit(args)
-        self.assertEqual(queue.claim()["args"], list(args))
+        job = queue.claim()
+        self.assertEqual(job["args"], list(args[:6]))
+        self.assertEqual(job["repo_id"], 123)

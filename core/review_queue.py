@@ -95,8 +95,12 @@ class ReviewQueue:
         self.running += 1
         result = None
         try:
+            args = job["args"]
+            repo_id = job.get("repo_id")
+            if len(args) == 7:
+                *args, repo_id = args
             process = partial(
-                process_pull_request_review, *job["args"], retry_transient=True,
+                process_pull_request_review, *args, repo_id=repo_id, retry_transient=True,
                 can_publish=partial(self.durable.renew, job),
             )
             try:

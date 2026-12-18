@@ -9,6 +9,7 @@ import httpx
 import mongomock
 
 from core.mongo_review_queue import MongoReviewQueue
+from core.review_queue import ReviewQueue
 from main import app
 
 
@@ -59,6 +60,22 @@ class DurableQueueTests(unittest.TestCase):
 
 
 class WebhookStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_accepts_old_and_new_repository_metadata(self):
+        durable = MongoReviewQueue("mongodb://unused", client=mongomock.MongoClient())
+        queue = ReviewQueue(durable)
+        args = [1, "Owner", "Repo", 7, "abc", "main"]
+        durable.submit(args, repo_id=123)
+        job = durable.claim()
+        self.assertEqual(job["args"], args)
+        self.assertEqual(job["repo_id"], 123)
+        for payload, expected in (({"args": args}, None), ({"args": args + [123]}, 123), (job, 123)):
+            with self.subTest(payload=payload), patch("reviewer.process_pull_request_review") as review, \
+                 patch.object(durable, "finish") as finish:
+                await queue._run_durable(payload)
+                self.assertEqual(review.call_args.args, tuple(args))
+                self.assertEqual(review.call_args.kwargs["repo_id"], expected)
+                finish.assert_called_once_with(payload, review.return_value)
+
     async def test_storage_failure_returns_503(self):
         class Failed:
             def submit(self, args):
