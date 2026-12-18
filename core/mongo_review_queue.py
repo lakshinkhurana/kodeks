@@ -24,10 +24,10 @@ class MongoReviewQueue:
         self.jobs.create_index("expires_at", expireAfterSeconds=0)
 
     def submit(self, args):
-        installation, owner, repo, number, head, base = args
+        _, owner, repo, number, head, *_ = args
         key = f"{owner.lower()}/{repo.lower()}:{number}:{head}"
         now = datetime.now(timezone.utc)
-        job = {"_id": key, "args": [installation, owner, repo, number, head, base],
+        job = {"_id": key, "args": list(args),
                "status": "pending", "attempts": 0, "available_at": now, "created_at": now}
         try:
             self.jobs.insert_one(job)

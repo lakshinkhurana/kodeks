@@ -19,6 +19,7 @@ from core.github_api import (
     is_current_branch_head, is_transient_api_error, post_pr_comment,
 )
 from core.github_auth import get_installation_token
+from core.dashboard_store import SEVERITIES, record_published_review
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ TIMEOUT_REVIEW_BODY = (
 )
 
 
-PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Return [] when clean.
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Include a short title, severity (critical, high, medium, low, info), and suggested_patch (a minimal unified diff against the proposed code, without Markdown fences, or null if uncertain). Return [] when clean.
 
 Review Rules:
 1. Root-cause contract fidelity: Never recommend renaming presentation keys, variables, or caller contracts to match a broken callee return value. Fix the offending function definition.
@@ -98,8 +99,10 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
 
     if not isinstance(parsed, list):
         raise LLMResponseError("LLM review must be a JSON array")
+    required = {"file", "line", "comment"}
+    allowed = required | {"title", "severity", "suggested_patch"}
     for item in parsed:
-        if not isinstance(item, dict) or item.keys() != {"file", "line", "comment"}:
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
             raise LLMResponseError("LLM review contains an invalid finding")
         if not isinstance(item["file"], str) or not item["file"].strip():
             raise LLMResponseError("LLM finding needs a file path")
@@ -107,6 +110,12 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
             raise LLMResponseError("LLM finding has an invalid line number")
         if not isinstance(item["comment"], str) or not item["comment"].strip():
             raise LLMResponseError("LLM finding needs a comment")
+        if item.get("severity") not in SEVERITIES:
+            item.pop("severity", None)
+        for key, limit in (("title", 160), ("suggested_patch", 32768)):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                item.pop(key, None)
     return parsed
 
 
@@ -323,6 +332,7 @@ def sendRequest(
     check_current: bool = False,
     retry_transient: bool = False,
     can_publish=None,
+    repo_id: int | None = None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
     base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha) if check_current else None
@@ -408,7 +418,8 @@ def sendRequest(
             )
         return result
 
-    valid_comments, general_findings = partition_review_comments(result.comments, diff)
+    published = []
+    valid_comments, general_findings = partition_review_comments(result.comments, diff, published=published)
 
     body = "### Kodeks Automated Review\n\n"
     if omitted_context:
@@ -435,6 +446,7 @@ def sendRequest(
             comments=valid_comments,
         )
 
+    record_published_review(token, repo_id, repository, pr_number, review, published)
     result.comments = valid_comments
     result.review_url = review.get("html_url") if isinstance(review, dict) else None
     result.email_sent = send_review_email(
@@ -454,6 +466,7 @@ def process_pull_request_review(
     pr_number: int,
     head_sha: str,
     base_ref: str = "main",
+    repo_id: int | None = None,
     *,
     retry_transient: bool = False,
     can_publish=None,
@@ -473,7 +486,7 @@ def process_pull_request_review(
     try:
         result = sendRequest(
             token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True,
-            retry_transient=retry_transient, can_publish=can_publish,
+            retry_transient=retry_transient, can_publish=can_publish, repo_id=repo_id,
         )
     except httpx.HTTPError as exc:
         logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)

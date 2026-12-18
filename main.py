@@ -130,7 +130,8 @@ async def webhook(request: Request):
         return {"status": "ignored"}
 
     owner, repo = full_name.split("/", 1)
-    args = (installation_id, owner, repo, pr_number, head_sha, base_ref)
+    repo_id = payload["repository"].get("id")
+    args = (installation_id, owner, repo, pr_number, head_sha, base_ref, repo_id)
     queue = request.app.state.review_queue
     if queue.durable:
         if queue.stopping:
