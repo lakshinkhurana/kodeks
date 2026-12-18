@@ -16,9 +16,9 @@ function control(text, action, label = text) {
 
 function network(data) {
   const nodes = data.nodes.map((node, i) => {
-    const radius = 26 * Math.sqrt(i);
+    const radius = 32 * Math.sqrt(i);
     const angle = i * 2.4;
-    return {...node, x: radius * Math.cos(angle), y: radius * Math.sin(angle),
+    return {...node, x: radius * Math.cos(angle) * 1.6, y: radius * Math.sin(angle),
       callers: new Set(), calls: new Set(), vx: 0, vy: 0};
   });
   const byId = new Map(nodes.map(node => [node.id, node]));
@@ -31,7 +31,7 @@ function network(data) {
   });
   for (const node of nodes) {
     node.degree = node.calls.size + node.callers.size;
-    node.radius = 3 + Math.min(8, Math.sqrt(node.degree) * 1.5);
+    node.radius = 2 + Math.min(6, Math.sqrt(node.degree) * 1.3);
   }
   return {nodes, edges};
 }
@@ -40,8 +40,8 @@ function network(data) {
 function relax(nodes, edges, heat) {
   const grid = new Map();
   for (const node of nodes) {
-    const col = Math.floor(node.x / 90);
-    const row = Math.floor(node.y / 90);
+    const col = Math.floor(node.x / 175);
+    const row = Math.floor(node.y / 175);
     for (let y = row - 1; y <= row + 1; y++) {
       for (let x = col - 1; x <= col + 1; x++) {
         const cell = grid.get(y * 65536 + x);
@@ -49,9 +49,10 @@ function relax(nodes, edges, heat) {
         for (const other of cell) {
           const dx = node.x - other.x;
           const dy = node.y - other.y;
-          const distance = Math.max(1, Math.hypot(dx, dy));
-          if (distance > 90) continue;
-          const force = Math.min(8, (90 - distance) * 3 / distance) / distance;
+          const squared = dx * dx + dy * dy;
+          if (squared > 175 * 175) continue;
+          const distance = Math.sqrt(Math.max(1, squared));
+          const force = Math.min(8, (175 - distance) * 3 / distance) / distance;
           node.vx += dx * force;
           node.vy += dy * force;
           other.vx -= dx * force;
@@ -67,19 +68,54 @@ function relax(nodes, edges, heat) {
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const distance = Math.max(1, Math.hypot(dx, dy));
-    const pull = (distance - 68) * .09 / distance;
+    const pull = (distance - 25) * .33 / (distance * Math.sqrt(Math.max(from.degree, to.degree)));
     from.vx += dx * pull;
     from.vy += dy * pull;
     to.vx -= dx * pull;
     to.vy -= dy * pull;
   }
   for (const node of nodes) {
-    node.vx = (node.vx - node.x * .009) * .64;
-    node.vy = (node.vy - node.y * .009) * .64;
+    node.vx = (node.vx - node.x * .0015) * .64;
+    node.vy = (node.vy - node.y * .007) * .64;
     const step = Math.min(1, 18 / Math.max(1, Math.hypot(node.vx, node.vy))) * heat;
     node.x += step * node.vx;
     node.y += step * node.vy;
   }
+}
+
+// Transmit the drag outwards once per function, even in recursive call graphs.
+export function startDrag(root) {
+  const seen = new Set([root]);
+  const springs = [];
+  for (const parent of seen) {
+    for (const node of [...parent.calls, ...parent.callers]) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      springs.push({node, parent, x:node.x, y:node.y, px:parent.x, py:parent.y, vx:0, vy:0});
+    }
+  }
+  return {
+    move(dx, dy) {
+      root.x += dx;
+      root.y += dy;
+    },
+    tick() {
+      let moving = false;
+      for (const spring of springs) {
+        const {node, parent, x, y, px, py} = spring;
+        const dx = parent.x - px, dy = parent.y - py;
+        // Nearby functions trail the pointer. Long drags pull the whole branch along.
+        const follow = 1 - Math.min(.42, 24 / Math.max(1, Math.hypot(dx, dy)));
+        const ax = x + dx * follow - node.x, ay = y + dy * follow - node.y;
+        spring.vx = spring.vx * .56 + ax * .19;
+        spring.vy = spring.vy * .56 + ay * .19;
+        node.x += spring.vx;
+        node.y += spring.vy;
+        if (Math.abs(ax) + Math.abs(ay) + Math.abs(spring.vx) + Math.abs(spring.vy) > .03) moving = true;
+      }
+      return moving;
+    }
+  };
 }
 
 export function renderGraph(root, data, owner, repo) {
@@ -105,35 +141,57 @@ export function renderGraph(root, data, owner, repo) {
   search.placeholder = "Find a function or file";
   search.setAttribute("aria-label", search.placeholder);
   const panel = el("div", "", "graph-info");
-  const stats = el("div", "", "graph-stats");
-  stats.append(el("span", nodes.length + " functions · " + edges.length + " connections"),
-    el("span", data.commit_sha.slice(0, 7)));
-  sidebar.append(search, panel);
+  const stats = el("div", "Arranging functions…", "graph-stats");
+  const isolated = nodes.filter(node => !node.degree);
+  const connected = nodes.filter(node => node.degree);
+  const toggle = control("Isolated · " + isolated.length, () => {
+    showIsolated = !showIsolated;
+    if (!showIsolated && selected && !selected.degree) select(null);
+    updateVisible();
+    fit();
+  }, "Show isolated functions");
+  toggle.className = "graph-isolated";
+  toggle.hidden = !isolated.length || !connected.length;
+  const close = control("×", () => {select(null); canvas.focus();}, "Close function panel");
+  close.className = "graph-close";
+  close.hidden = panel.hidden = true;
+  stats.title = "Commit " + data.commit_sha.slice(0, 7);
+  sidebar.append(search, close, panel);
   tools.append(control("−", () => zoom(.75), "Zoom out"), control("+", () => zoom(1.33), "Zoom in"),
     control("Fit", fit, "Fit graph"));
-  stage.append(canvas, tools, stats);
+  stage.append(canvas, tools, stats, toggle);
   layout.append(stage, sidebar);
   root.append(layout);
   if (data.truncated) root.append(el("p", "Showing a limited snapshot of this large repository.", "graph-note"));
 
-  let width, height, scale, left, top, drag, hover, selected;
-  const screenX = node => left + node.x * scale;
-  const screenY = node => top + node.y * scale;
-  const size = node => Math.max(2.5, node.radius * Math.min(1.5, Math.sqrt(scale)));
+  let width, height, scale, fitScale, left, top, drag, hover, selected;
+  let visible, showIsolated = !connected.length;
+  const portrait = () => width < height - 80;
+  const axisX = node => portrait() ? node.y : node.x;
+  const axisY = node => portrait() ? node.x : node.y;
+  const screenX = node => left + axisX(node) * scale;
+  const screenY = node => top + axisY(node) * scale;
+  const size = node => Math.max(1.7, node.radius * Math.min(1.6, Math.sqrt(scale)));
 
+  function updateVisible() {
+    visible = showIsolated ? nodes : connected;
+    toggle.setAttribute("aria-pressed", String(showIsolated));
+    stats.textContent = visible.length + " functions · " + edges.length + " links";
+  }
   function fit() {
-    const xs = nodes.map(node => node.x);
-    const ys = nodes.map(node => node.y);
+    const xs = visible.map(axisX);
+    const ys = visible.map(axisY);
     const minX = Math.min(...xs), maxX = Math.max(...xs);
     const minY = Math.min(...ys), maxY = Math.max(...ys);
-    scale = Math.min(2, (width - 72) / Math.max(1, maxX - minX), (height - 115) / Math.max(1, maxY - minY));
+    scale = fitScale = Math.min(2, Math.max(1, width - 68) / Math.max(1, maxX - minX),
+      Math.max(1, height - 150) / Math.max(1, maxY - minY));
     left = (width - (minX + maxX) * scale) / 2;
     top = (height - (minY + maxY) * scale) / 2;
     draw();
   }
 
   function zoom(factor, x = width / 2, y = height / 2) {
-    const next = Math.min(6, Math.max(.04, scale * factor));
+    const next = Math.min(6, Math.max(fitScale / 3, scale * factor));
     left = x + (left - x) * next / scale;
     top = y + (top - y) * next / scale;
     scale = next;
@@ -141,70 +199,72 @@ export function renderGraph(root, data, owner, repo) {
   }
 
   function draw() {
-    const focus = hover || selected;
-    const adjacent = node => focus && (focus.callers.has(node) || focus.calls.has(node));
+    const focus = drag?.node || hover || selected;
+    const related = focus && new Set([...focus.calls, ...focus.callers]);
     context.clearRect(0, 0, width, height);
     for (const {from, to} of edges) {
       const active = focus === from || focus === to;
-      const color = active ? (from === focus ? "#d4ff00" : "#80caff") : focus ? "#202733" : "#384353";
-      context.strokeStyle = color;
-      context.lineWidth = active ? 1.6 : .8;
-      const x = screenX(to), y = screenY(to);
-      const angle = Math.atan2(y - screenY(from), x - screenX(from));
+      context.strokeStyle = active ? (from === focus ? "#c3df53" : "#80caff") : focus ? "#20242d" : "#3c424e";
+      context.lineWidth = active ? 1.2 : .75;
       context.beginPath();
+      const x = screenX(to), y = screenY(to);
       if (from === to) context.arc(x + size(to), y - size(to), size(to), 0, 2 * Math.PI);
       else {
         context.moveTo(screenX(from), screenY(from));
         context.lineTo(x, y);
       }
       context.stroke();
-      if (active && from !== to) {
-        const tipX = x - Math.cos(angle) * (size(to) + 2);
-        const tipY = y - Math.sin(angle) * (size(to) + 2);
-        context.beginPath();
-        context.moveTo(tipX, tipY);
-        for (const offset of [-.48, .48]) {
-          context.lineTo(tipX - 8 * Math.cos(angle + offset), tipY - 8 * Math.sin(angle + offset));
-        }
-        context.fillStyle = color;
-        context.fill();
-      }
     }
 
-    for (const node of nodes) {
-      const x = screenX(node), y = screenY(node);
-      context.fillStyle = node === focus ? "#d4ff00" : adjacent(node) ? "#f4f8ff" :
-        focus ? "#424e62" : node.degree ? "#b5c3d7" : "#64748b";
-      context.beginPath();
-      context.arc(x, y, size(node), 0, Math.PI * 2);
-      context.fill();
+    const dots = [];
+    for (const node of visible) {
+      const x = screenX(node), y = screenY(node), r = size(node);
+      if (x < -r || x > width + r || y < -r || y > height + r) continue;
+      dots.push({x,y,r});
+      context.fillStyle = node === focus ? "#d4ff00" : related?.has(node) ? "#f0f4fa" :
+        focus ? "#393e49" : node.degree > 3 ? "#dae0ed" : node.degree ? "#9ca6b6" : "#646c7d";
       if (node === focus) {
         context.beginPath();
-        context.arc(x, y, size(node) + 5, 0, Math.PI * 2);
-        context.strokeStyle = "#d4ff00";
-        context.lineWidth = 1;
-        context.stroke();
+        context.arc(x, y, r + 7, 0, Math.PI * 2);
+        context.fillStyle = "#d4ff0026";
+        context.fill();
+        context.fillStyle = "#d4ff00";
       }
+      context.beginPath();
+      context.arc(x, y, r, 0, Math.PI * 2);
+      context.fill();
     }
-    context.font = "12px 'JetBrains Mono', monospace";
+
+    context.font = "12px Geist, system-ui, sans-serif";
     context.textAlign = "center";
     const labels = [];
-    const candidates = focus ? [focus, ...new Set([...focus.calls, ...focus.callers])] : ranked;
+    const candidates = focus ? [focus, ...related] : ranked;
+    const detail = Math.max(0, Math.log2(scale / fitScale));
+    const budget = (width < 550 ? 2 : 4) + detail * 8;
     for (const node of candidates) {
-      if (labels.length >= 45) break;
-      const y = screenY(node) + size(node) + 19;
-      const text = node.name.length > 30 ? node.name.slice(0, 28) + "…" : node.name + "()";
+      if (labels.length >= (focus ? 12 : Math.min(36, budget))) break;
+      if (!showIsolated && !node.degree) continue;
+      const cx = screenX(node), cy = screenY(node);
+      if (cx < 0 || cx > width || cy < 0 || cy > height) continue;
+      const text = node.name.length > 28 ? node.name.slice(0, 26) + "…" : node.name;
       const half = context.measureText(text).width / 2 + 5;
-      const x = Math.max(half, Math.min(width - half, screenX(node)));
-      if (screenX(node) < 0 || screenX(node) > width || y < 14 || y > height - 4) continue;
-      if (labels.some(box => Math.abs(box.x - x) < box.half + half && Math.abs(box.y - y) < 18)) continue;
+      const x = Math.max(half, Math.min(width - half, cx));
+      const offset = size(node) + 12;
+      const y = [cy + offset, cy - offset].find(y => {
+        if (y < 11 || y > height - 11) return false;
+        if (labels.some(box => Math.abs(box.x - x) < box.half + half && Math.abs(box.y - y) < 18)) return false;
+        return node === focus || !dots.some(dot => Math.abs(dot.x - x) < half + dot.r && Math.abs(dot.y - y) < 8 + dot.r);
+      });
+      if (y === undefined) continue;
+      context.globalAlpha = focus ? 1 : Math.min(1, budget - labels.length) * Math.min(1, .78 + detail * .2);
+      context.fillStyle = node === focus ? "#d4ff00" : focus ? "#dce3ef" : "#c2cad9";
+      context.shadowColor = "#08090d";
+      context.shadowBlur = 4;
+      context.fillText(text, x, y + 4);
       labels.push({x, y, half});
-      context.lineWidth = 4;
-      context.strokeStyle = "#0c0e14";
-      context.strokeText(text, x, y);
-      context.fillStyle = node === focus ? "#d4ff00" : "#c6cfde";
-      context.fillText(text, x, y);
     }
+    context.shadowBlur = 0;
+    context.globalAlpha = 1;
   }
 
   function list(title, collection) {
@@ -223,20 +283,24 @@ export function renderGraph(root, data, owner, repo) {
     hover = null;
     search.value = "";
     panel.replaceChildren();
-    if (!node) {
-      list("Functions", new Set(ranked));
-    } else {
-      if (center) {
-        scale = Math.max(1, scale);
-        left = width / 2 - node.x * scale;
-        top = height / 2 - node.y * scale;
+    close.hidden = panel.hidden = !node;
+    if (node) {
+      if (!node.degree && !showIsolated) {
+        showIsolated = true;
+        updateVisible();
+      }
+      const dock = sidebar.offsetWidth < width / 2 ? sidebar.offsetWidth + 24 : 0;
+      if (center || (dock && screenX(node) < dock + 30)) {
+        if (center) scale = Math.max(1, scale);
+        left = (width + dock) / 2 - axisX(node) * scale;
+        top = height / 2 - axisY(node) * scale;
       }
       const source = el("a", node.file + ":" + node.line + " ↗");
       source.href = "https://github.com/" + owner + "/" + repo + "/blob/" + encodeURIComponent(data.commit_sha)
         + "/" + node.file.split("/").map(encodeURIComponent).join("/") + "#L" + node.line;
       source.target = "_blank";
       source.rel = "noopener noreferrer";
-      panel.append(control("← All functions", () => select(null)), el("h2", node.qualname));
+      panel.append(control("← All functions", showList), el("h2", node.qualname));
       if (node.file) panel.append(source);
       list("Called by", node.callers);
       list("Calls", node.calls);
@@ -245,23 +309,42 @@ export function renderGraph(root, data, owner, repo) {
     draw();
   }
 
-  search.oninput = () => {
+  function showList() {
     const term = search.value.trim().toLowerCase();
     selected = hover = null;
+    close.hidden = panel.hidden = false;
     panel.replaceChildren();
     const matches = ranked.filter(node => (node.id + " " + node.file).toLowerCase().includes(term));
     list(term ? "Matches" : "Functions", new Set(matches));
     if (!matches.length) panel.append(el("p", "No matching functions."));
+    panel.scrollTop = 0;
     draw();
-  };
+  }
+  search.oninput = showList;
+  search.onfocus = showList;
+  search.onclick = () => {if (panel.hidden || selected) showList();};
   search.onkeydown = event => {
-    if (event.key === "Enter") panel.querySelector("button")?.click();
-    if (event.key === "Escape") select(null);
+    if (event.key === "Enter" && !selected) panel.querySelector("button")?.click();
   };
+  sidebar.onkeydown = event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      select(null);
+      canvas.focus();
+    }
+  };
+
+  let motion, animating = false;
+  function animate() {
+    if (!layout.isConnected) return;
+    animating = motion.tick();
+    draw();
+    if (animating) requestAnimationFrame(animate);
+  }
 
   function hit(x, y) {
     let closest, distance = Infinity;
-    for (const node of nodes) {
+    for (const node of visible) {
       const delta = Math.hypot(x - screenX(node), y - screenY(node));
       if (delta < distance && delta <= size(node) + 7) {
         closest = node;
@@ -272,6 +355,7 @@ export function renderGraph(root, data, owner, repo) {
   }
   canvas.onpointerdown = event => {
     if (drag || event.button !== 0) return;
+    hover = null;
     canvas.setPointerCapture(event.pointerId);
     const x = event.offsetX, y = event.offsetY;
     drag = {id:event.pointerId, x, y, node:hit(x, y), moved:false};
@@ -289,24 +373,37 @@ export function renderGraph(root, data, owner, repo) {
     if (event.pointerId !== drag.id) return;
     const dx = event.offsetX - drag.x, dy = event.offsetY - drag.y;
     if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-    drag.moved = true;
     if (drag.node) {
-      drag.node.x += dx / scale;
-      drag.node.y += dy / scale;
+      if (!drag.moved) motion = startDrag(drag.node);
+      if (portrait()) motion.move(dy / scale, dx / scale);
+      else motion.move(dx / scale, dy / scale);
+      if (!animating) {
+        animating = true;
+        requestAnimationFrame(animate);
+      }
     } else {
       left += dx;
       top += dy;
+      draw();
     }
+    drag.moved = true;
     drag.x = event.offsetX;
     drag.y = event.offsetY;
-    draw();
   };
   canvas.onpointerup = event => {
     if (event.pointerId !== drag?.id) return;
-    if (!drag.moved) select(drag.node);
+    const {moved, node} = drag;
     drag = null;
+    hover = null;
+    if (!moved) select(node);
+    else draw();
   };
-  canvas.onlostpointercapture = () => { drag = null; };
+  canvas.onlostpointercapture = () => {
+    if (drag) {
+      drag = hover = null;
+      draw();
+    }
+  };
   canvas.onpointerleave = () => { hover = null; draw(); };
   canvas.addEventListener("wheel", event => {
     event.preventDefault();
@@ -327,15 +424,21 @@ export function renderGraph(root, data, owner, repo) {
     event.preventDefault();
   };
 
+  layout.inert = true;
+  const iterations = Math.max(100, Math.min(320, Math.ceil(68000 / nodes.length)));
   let iteration = 0;
   function settle() {
-    if (!root.isConnected || !layout.isConnected) return;
-    const deadline = performance.now() + 9;
-    while (iteration < 90 && performance.now() < deadline) {
-      relax(nodes, edges, 1 - iteration++ / 90);
+    if (!layout.isConnected) return;
+    const deadline = performance.now() + 8;
+    while (iteration < iterations && performance.now() < deadline) {
+      relax(nodes, edges, Math.min(1, (iterations - iteration++) / 65));
     }
-    fit();
-    if (iteration < 90) requestAnimationFrame(settle);
+    if (iteration < iterations) requestAnimationFrame(settle);
+    else {
+      updateVisible();
+      fit();
+      layout.inert = false;
+    }
   }
   const resize = new ResizeObserver(() => {
     width = stage.clientWidth;
@@ -344,11 +447,8 @@ export function renderGraph(root, data, owner, repo) {
     canvas.width = width * ratio;
     canvas.height = height * ratio;
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    fit();
-    if (!iteration) {
-      select(null);
-      settle();
-    }
+    if (!iteration) settle();
+    else if (iteration === iterations) fit();
   });
   resize.observe(stage);
 }
