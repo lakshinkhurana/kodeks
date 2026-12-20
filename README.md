@@ -20,7 +20,10 @@ KODEKS operates on an asynchronous, event-driven pipeline designed for sub-secon
 
 ```mermaid
 flowchart TD
-    GH[GitHub Pull Request Event] -->|HMAC-SHA256 Signed Webhook| API[FastAPI Webhook Gateway]
+    GH[GitHub Webhook Event] -->|Direct HMAC-SHA256 /webhook| API[FastAPI Webhook Gateway]
+    GH -->|Optional Edge /webhook| EDGE["Cloudflare Worker and Queue"]
+    EDGE -->|KODEKS_RELAY_SECRET /webhook/relay| API
+    EDGE -->|Immediate 202 Accepted| GH
     API -->|Immediate 202 Accepted| GH
     API -->|Async Background Task| WORKER[Review Pipeline Worker]
 
@@ -60,6 +63,8 @@ flowchart TD
 * **FastAPI Gateway (`main.py`):** Receives GitHub webhook events (`pull_request: opened, synchronize`). Validates payload authenticity using HMAC-SHA256 signature verification (`X-Hub-Signature-256`).
 * **Non-blocking Dispatch:** Accepts verified GitHub events into the review queue before responding with HTTP `202 Accepted`.
 * **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
+
+For deployments that buffer deliveries ahead of Render cold starts, an optional Cloudflare Worker relay (`edge/`) accepts `POST /webhook` with its own `GITHUB_WEBHOOK_SECRET`, queues compact event metadata, and returns HTTP `202` before forwarding signed metadata with `KODEKS_RELAY_SECRET` to FastAPI `POST /webhook/relay`. That relay path requires `KODEKS_QUEUE_MONGODB_URI` on Render while direct `POST /webhook` stays active for fallback or rollback. See [edge/README.md](edge/README.md) for deployment, verification, and rollback steps.
 
 The service runs two jobs at a time across reviews and default-branch indexing. Set `KODEKS_QUEUE_MONGODB_URI` to enable the durable review queue. It uses the URI's database, or `kodeks` by default, and stores job identifiers and status in `review_jobs`. It retries transient GitHub read and model failures up to three total attempts and retains terminal jobs for seven days. Use a dedicated database user with access to that database.
 
