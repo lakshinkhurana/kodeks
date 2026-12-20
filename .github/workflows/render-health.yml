@@ -17,10 +17,12 @@ jobs:
         env:
           RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
         run: |
-          body="$(curl --fail --silent --show-error --proto '=https' \
-            --connect-timeout 10 --max-time 80 --retry 2 --retry-max-time 100 \
-            --header 'Accept: application/json' "${RENDER_URL%/}/healthz")"
-          test "$body" = '{"status":"ok"}'
+          # Space retries past 12-16s cold starts while capping total curl time at 120s.
+          result="$(timeout 120 curl --fail --silent --show-error --proto '=https' \
+            --connect-timeout 10 --max-time 80 --retry 7 --retry-delay 10 --retry-max-time 100 \
+            --header 'Accept: application/json' --write-out '\n%{http_code}' \
+            "${RENDER_URL%/}/healthz")" &&
+            test "$result" = "$(printf '{"status":"ok"}\n200')"
       - name: Check review queue health
         env:
           RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
