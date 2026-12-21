@@ -11,25 +11,52 @@ jobs:
   ping:
     if: ${{ vars.KODEKS_RENDER_URL != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
+    env:
+      HEALTH_BASE_URL: ${{ vars.KODEKS_HEALTH_BASE_URL || (github.repository == 'lakshinkhurana/kodeks' && 'https://kodeks-webhook.lakshinkhurana.workers.dev/backend') || vars.KODEKS_RENDER_URL }}
+      CHECK_HEALTH: |
+        set -u
+        endpoint="${1:?}" max_attempts="${2:?}" sleep_s="${3:?}" max_time="${4:?}"
+        base_url="${HEALTH_BASE_URL:-}"
+        base_url="${base_url#"${base_url%%[![:space:]]*}"}"
+        base_url="${base_url%"${base_url##*[![:space:]]}"}"
+        while [[ "$base_url" == */ ]]; do base_url="${base_url%/}"; done
+        url_re='^https://[^[:space:][:cntrl:]/?#@]+(/[^[:space:][:cntrl:]?#/]+)*$'
+        if [[ ! "$base_url" =~ $url_re ]]; then
+          echo "$endpoint check failed (invalid HTTPS base URL)"
+          exit 1
+        fi
+        expected=$(printf '{"status":"ok"}\n200')
+        last_diag="unknown error"
+        for ((attempt=1; attempt<=max_attempts; attempt++)); do
+          if out="$(curl --disable --globoff --silent --proto '=https' --connect-timeout 10 \
+            --max-time "$max_time" --header 'Accept: application/json' \
+            --write-out '\n%{http_code}' "${base_url}/${endpoint}" 2>/dev/null)"; then
+            [ "$out" = "$expected" ] && exit 0
+            code="${out##*$'\n'}"
+            case "$code" in
+              200) last_diag="HTTP 200 (invalid body)"; break ;;
+              408|429|502|504) last_diag="HTTP $code" ;;
+              *) last_diag="HTTP ${code:-unknown}"; break ;;
+            esac
+          else
+            last_diag="curl exit $?"
+          fi
+          [ "$attempt" -eq "$max_attempts" ] && break
+          sleep "$sleep_s"
+        done
+        echo "$endpoint check failed ($last_diag)"
+        exit 1
     steps:
       - name: Check the backend health endpoint
-        env:
-          RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
         run: |
-          # Space retries past 12-16s cold starts while capping total curl time at 120s.
-          result="$(timeout 120 curl --fail --silent --show-error --proto '=https' \
-            --connect-timeout 10 --max-time 80 --retry 7 --retry-delay 10 --retry-max-time 100 \
-            --header 'Accept: application/json' --write-out '\n%{http_code}' \
-            "${RENDER_URL%/}/healthz")" &&
-            test "$result" = "$(printf '{"status":"ok"}\n200')"
+          rc=0
+          timeout 120 bash -c "$CHECK_HEALTH" -- healthz 11 10 78 || rc=$?
+          [ "$rc" -ne 124 ] || echo "healthz check failed (timeout exit 124)"
+          exit "$rc"
       - name: Check review queue health
-        env:
-          RENDER_URL: ${{ vars.KODEKS_RENDER_URL }}
         run: |
-          if ! result="$(curl --silent --proto '=https' --connect-timeout 10 --max-time 30 \
-            --header 'Accept: application/json' --write-out '\n%{http_code}' "${RENDER_URL%/}/review-healthz")" \
-            || [ "$result" != "$(printf '{"status":"ok"}\n200')" ]; then
-            echo "Review queue health check failed"
-            exit 1
-          fi
+          rc=0
+          timeout 40 bash -c "$CHECK_HEALTH" -- review-healthz 5 5 20 || rc=$?
+          [ "$rc" -ne 124 ] || echo "review-healthz check failed (timeout exit 124)"
+          exit "$rc"

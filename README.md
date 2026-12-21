@@ -70,7 +70,7 @@ The service runs two jobs at a time across reviews and default-branch indexing. 
 
 Without that URI, the queue holds up to 100 waiting jobs in memory. Pending in-memory jobs can be lost on restart. A full queue or storage outage returns HTTP 503. GitHub records failed deliveries and [requires explicit redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
 
-The scheduled GitHub health workflow polls `/review-healthz` for 80 or more waiting jobs, a review failure in the past 20 minutes, or a queue storage outage. Use the workflow run and Render logs to investigate.
+The scheduled GitHub health workflow (`.github/workflows/render-health.yml`) handles the timer and alert channel, probing Render `/healthz` and `/review-healthz` through Worker `/backend/healthz` and `/backend/review-healthz` in `lakshinkhurana/kodeks` (with `KODEKS_RENDER_URL` fallback on forks). `/review-healthz` checks for 80 or more waiting jobs, a review failure in the past 20 minutes, or a queue storage outage. Uptime is not guaranteed. See [edge/README.md](edge/README.md) for Worker health routing, scheduling limits, and probe rollback via `KODEKS_HEALTH_BASE_URL`, and use the workflow run and Render logs to investigate failures.
 
 Reviews post advisory comments by default. Set `KODEKS_ALLOW_BOT_APPROVALS=true` to opt into formal approvals for clean reviews with repository context. See [review data handling](docs/data-handling.md) before enabling the app on private repositories.
 

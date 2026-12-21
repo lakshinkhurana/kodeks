@@ -4,7 +4,7 @@ This runbook covers deploying, verifying, monitoring, and rolling back the optio
 
 ## Architecture and Secret Boundaries
 
-The Cloudflare Worker exposes `POST /webhook` for GitHub App deliveries and `GET /healthz` for Worker configuration checks. On `POST /webhook`, it authenticates the raw request bytes in memory with `X-Hub-Signature-256` against its own `env.GITHUB_WEBHOOK_SECRET`, discards the raw body, enqueues compact dispatch metadata onto the `kodeks-webhooks` Cloudflare Queue for `pull_request` (`opened` or `synchronize`), default-branch `push` (an optional GitHub App subscription), or signed `ping` events, and returns HTTP `202` after enqueueing.
+The Cloudflare Worker exposes `POST /webhook` for GitHub App deliveries, `GET /healthz` unchanged as a configuration-only Worker check, and `GET /backend/healthz` plus `GET /backend/review-healthz` to forward fixed requests to Render `/healthz` and `/review-healthz`. On `POST /webhook`, it authenticates the raw request bytes in memory with `X-Hub-Signature-256` against its own `env.GITHUB_WEBHOOK_SECRET`, discards the raw body, enqueues compact dispatch metadata onto the `kodeks-webhooks` Cloudflare Queue for `pull_request` (`opened` or `synchronize`), default-branch `push` (an optional GitHub App subscription), or signed `ping` events, and returns HTTP `202` after enqueueing.
 
 The Cloudflare Queues consumer generates a fresh signature with `KODEKS_RELAY_SECRET` and sends the compact metadata via `POST` to Render FastAPI at `https://kodeks-api-fr0d.onrender.com/webhook/relay`. FastAPI `/webhook/relay` requires durable MongoDB (`KODEKS_QUEUE_MONGODB_URI`) for `pull_request` jobs and verified `ping` checks, while default-branch `push` handling is best-effort in-memory.
 
@@ -64,9 +64,13 @@ Before changing the GitHub App settings, verify `/healthz` and the full relay pa
 
 ## Monitoring and Redelivery
 
-Monitor Render `/review-healthz`, Render application logs, and Cloudflare Queues backlog (`kodeks-webhooks` and `kodeks-webhooks-failed`). If jobs exhaust all 36 retries after the initial attempt (up to 37 total attempts) or expire past the 24-hour Free-plan retention window, trigger manual redelivery from the GitHub App's **Advanced** delivery history (available for 3 days from a delivery) or push a new commit.
+GitHub Actions (`.github/workflows/render-health.yml`) remains the timer and alert channel. In `lakshinkhurana/kodeks`, it probes Worker `GET /backend/healthz` and `GET /backend/review-healthz`, which forward fixed requests to Render `/healthz` and `/review-healthz`, while Worker `GET /healthz` stays configuration-only and forks retain `KODEKS_RENDER_URL`. No Cron Trigger is provisioned on the Worker now, though a future scheduled trigger can invoke the same Worker `scheduled` entry point for both probes. GitHub `schedule` gaps are possible, uptime is not guaranteed, and Render provides 750 free instance hours shared per month (up to 744 hours for one always-active service in a 31-day month).
+
+Monitor Render `/review-healthz` (directly or via `/backend/review-healthz`), Render application logs, and Cloudflare Queues backlog (`kodeks-webhooks` and `kodeks-webhooks-failed`). If jobs exhaust all 36 retries after the initial attempt (up to 37 total attempts) or expire past the 24-hour Free-plan retention window, trigger manual redelivery from the GitHub App's **Advanced** delivery history (available for 3 days from a delivery) or push a new commit.
 
 ## Rollback
+
+To roll back only the health probes to Render directly without touching GitHub App webhook settings or Worker secrets, set the optional `KODEKS_HEALTH_BASE_URL` repository variable to the existing direct `KODEKS_RENDER_URL` value.
 
 Direct Render ingestion at `https://kodeks-api-fr0d.onrender.com/webhook` remains active throughout with Render's original `GITHUB_WEBHOOK_SECRET`, so rollback requires no changes to Render direct verification.
 

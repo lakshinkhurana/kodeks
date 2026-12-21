@@ -1,5 +1,6 @@
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const RELAY_TIMEOUT_MS = 85_000;
+const HEALTH_TIMEOUT_MS = 70_000;
 const BASE_RETRY_SECONDS = 15;
 const MAX_RETRY_SECONDS = 1800;
 
@@ -335,6 +336,63 @@ async function deliverMessage(msg, relayUrl, signingKey) {
   }
 }
 
+function cancelBody(res) {
+  try { Promise.resolve(res?.body?.cancel?.()).catch(() => {}); } catch {}
+}
+
+async function readJsonWithAbort(res, signal) {
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => { cancelBody(res); reject(signal.reason ?? new Error("Backend timeout")); };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await (signal.aborted ? aborted : Promise.race([res.json(), aborted]));
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function probeBackend(env, targetPath) {
+  const relayUrl = isFetchEnvValid(env) ? parseRelayUrl(env.RELAY_URL) : null;
+  if (!relayUrl) return { ok: false, httpStatus: 503, status: "misconfigured" };
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(new Error("Backend timeout")); }, HEALTH_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${new URL(relayUrl).origin}${targetPath}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const mediaType = (res.headers?.get?.("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+    if (res.redirected || res.type === "opaqueredirect" || (res.status !== 200 && res.status !== 503) || mediaType !== "application/json") {
+      cancelBody(res);
+      return { ok: false, httpStatus: 502, status: "unavailable" };
+    }
+    const parsed = await readJsonWithAbort(res, controller.signal);
+    if (res.status === 200 && isPlainObject(parsed) && parsed.status === "ok") return { ok: true, httpStatus: 200, status: "ok" };
+    if (res.status === 503 && isPlainObject(parsed) && parsed.status === "degraded") return { ok: false, httpStatus: 503, status: "degraded" };
+    return { ok: false, httpStatus: 502, status: "unavailable" };
+  } catch {
+    return timedOut ? { ok: false, httpStatus: 504, status: "timeout" } : { ok: false, httpStatus: 502, status: "unavailable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const checkBackendHealthz = (env) => probeBackend(env, "/healthz");
+const checkBackendReviewHealthz = (env) => probeBackend(env, "/review-healthz");
+const BACKEND_PROBES = {
+  "/backend/healthz": checkBackendHealthz,
+  "/backend/review-healthz": checkBackendReviewHealthz,
+};
+
 export default {
   async fetch(request, env) {
     const pathname = new URL(request.url).pathname;
@@ -347,6 +405,14 @@ export default {
         return jsonResponse({ status: "misconfigured" }, 503, { "Cache-Control": "no-store" });
       }
       return jsonResponse({ status: "ok" }, 200, { "Cache-Control": "no-store" });
+    }
+
+    if (Object.hasOwn(BACKEND_PROBES, pathname)) {
+      if (request.method !== "GET") {
+        return jsonResponse({ status: "method_not_allowed" }, 405, { Allow: "GET", "Cache-Control": "no-store" });
+      }
+      const result = await BACKEND_PROBES[pathname](env);
+      return jsonResponse({ status: result.status }, result.httpStatus, { "Cache-Control": "no-store" });
     }
 
     if (pathname !== "/webhook") {
@@ -460,6 +526,13 @@ export default {
       } else {
         msg.retry({ delaySeconds: retryDelaySeconds(msg?.attempts) });
       }
+    }
+  },
+
+  async scheduled(_controller, env) {
+    for (const [path, check] of [["/healthz", checkBackendHealthz], ["/review-healthz", checkBackendReviewHealthz]]) {
+      const result = await check(env);
+      if (!result.ok) throw new Error(`Backend ${path} check failed: ${result.status}`);
     }
   },
 };
