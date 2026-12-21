@@ -17,7 +17,7 @@ Keep secret boundaries separated across systems.
 
 ## Queues, Retries, Stale Heads, and Idempotency
 
-* **Bounded retries and dead-letter queue** run in Cloudflare Queues without Cloudflare Workers Cron Triggers. Failed relay handoffs to Render FastAPI make up to 36 retries after the initial attempt (up to 37 total attempts) before moving to `kodeks-webhooks-failed`. On the Cloudflare Free plan, messages in both queues expire after 24 hours.
+* **Bounded retries and dead-letter queue** handle webhook relay retries in Cloudflare Queues independently of the five-minute health-check Cron Trigger. Failed relay handoffs to Render FastAPI make up to 36 retries after the initial attempt (up to 37 total attempts) before moving to `kodeks-webhooks-failed`. On the Cloudflare Free plan, messages in both queues expire after 24 hours.
 * **Idempotency** relies on MongoDB `review_jobs` deduplication by repository, PR number, and head SHA plus the HMAC review marker generated with Render `GITHUB_WEBHOOK_SECRET` before posting PR reviews.
 * **Stale head checks** run in Render FastAPI before expensive work and before publishing, skipping PR commits or default-branch heads that have already been superseded while queued or retrying.
 
@@ -34,13 +34,13 @@ npx wrangler@4.176.0 queues create kodeks-webhooks
 npx wrangler@4.176.0 queues create kodeks-webhooks-failed
 ```
 
-3. Deploy the Cloudflare Worker first (without Cron Triggers) before setting its secrets. Do not switch the GitHub App webhook settings yet.
+3. Set `RELAY_URL` in `edge/wrangler.toml` to your own Render `/webhook/relay` URL before deploying a fork or a fresh install. The Worker uses its HTTPS origin for health checks. Deploy from `edge/` with the single five-minute UTC schedule already in the file. Avoid adding a duplicate dashboard trigger. Keep the GitHub App pointed at its current URL until verification succeeds.
 
 ```bash
 npx wrangler@4.176.0 deploy
 ```
 
-4. Upload each Worker HMAC secret (a new `GITHUB_WEBHOOK_SECRET` distinct from Render's, and the matching `KODEKS_RELAY_SECRET`). Still do not switch GitHub yet; complete `/healthz` and signed `ping` verification first.
+4. Upload a new Worker `GITHUB_WEBHOOK_SECRET` distinct from Render's and the shared `KODEKS_RELAY_SECRET`. Until both secrets, the `EVENTS` binding and a valid HTTPS `RELAY_URL` are configured, GET requests to `/healthz`, `/backend/healthz` and `/backend/review-healthz` return HTTP 503 with status `misconfigured`. The scheduled handler throws an error, so Cloudflare records a failed run. Verify `/healthz` and a signed `ping` before switching GitHub.
 
 ```bash
 npx wrangler@4.176.0 secret put GITHUB_WEBHOOK_SECRET
@@ -64,13 +64,15 @@ Before changing the GitHub App settings, verify `/healthz` and the full relay pa
 
 ## Monitoring and Redelivery
 
-GitHub Actions (`.github/workflows/render-health.yml`) remains the timer and alert channel. In `lakshinkhurana/kodeks`, it probes Worker `GET /backend/healthz` and `GET /backend/review-healthz`, which forward fixed requests to Render `/healthz` and `/review-healthz`, while Worker `GET /healthz` stays configuration-only and forks retain `KODEKS_RENDER_URL`. No Cron Trigger is provisioned on the Worker now, though a future scheduled trigger can invoke the same Worker `scheduled` entry point for both probes. GitHub `schedule` gaps are possible, uptime is not guaranteed, and Render provides 750 free instance hours shared per month (up to 744 hours for one always-active service in a 31-day month).
+The Cloudflare Worker runs a single existing five-minute UTC Cron Trigger (`*/5 * * * *`) via `scheduled()`. It probes `/healthz` then `/review-healthz` sequentially against the `RELAY_URL` origin, and a failed `/healthz` check stops early and skips the `/review-healthz` queue probe.
 
-Monitor Render `/review-healthz` (directly or via `/backend/review-healthz`), Render application logs, and Cloudflare Queues backlog (`kodeks-webhooks` and `kodeks-webhooks-failed`). If jobs exhaust all 36 retries after the initial attempt (up to 37 total attempts) or expire past the 24-hour Free-plan retention window, trigger manual redelivery from the GitHub App's **Advanced** delivery history (available for 3 days from a delivery) or push a new commit.
+GitHub Actions (`.github/workflows/render-health.yml`) serves as a separate backup health monitor and failure notification channel. In `lakshinkhurana/kodeks`, it probes Worker `GET /backend/healthz` and `GET /backend/review-healthz`, while Worker `GET /healthz` stays configuration-only and forks retain `KODEKS_RENDER_URL`. GitHub `schedule` gaps are possible, GitHub does not report every Cloudflare Cron failure, and uptime is not guaranteed. Render provides 750 free instance hours shared per month (up to 744 hours for one always-active service in a 31-day month).
+
+Check Cloudflare **Cron Events** for scheduled probe runs, and separately monitor Render `/review-healthz` (directly or via `/backend/review-healthz`), Render application logs, and Cloudflare Queues backlog (`kodeks-webhooks` and `kodeks-webhooks-failed`). If webhook relay jobs exhaust all 36 retries after the initial attempt (up to 37 total attempts) or expire past the 24-hour Free-plan retention window, trigger manual redelivery from the GitHub App's **Advanced** delivery history (available for 3 days from a delivery) or push a new commit.
 
 ## Rollback
 
-To roll back only the health probes to Render directly without touching GitHub App webhook settings or Worker secrets, set the optional `KODEKS_HEALTH_BASE_URL` repository variable to the existing direct `KODEKS_RENDER_URL` value.
+To roll back only the GitHub workflow health probes to Render directly without touching GitHub App webhook settings or Worker secrets, set the optional `KODEKS_HEALTH_BASE_URL` repository variable to the existing direct `KODEKS_RENDER_URL` value.
 
 Direct Render ingestion at `https://kodeks-api-fr0d.onrender.com/webhook` remains active throughout with Render's original `GITHUB_WEBHOOK_SECRET`, so rollback requires no changes to Render direct verification.
 
