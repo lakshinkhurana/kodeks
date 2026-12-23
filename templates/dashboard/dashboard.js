@@ -8,6 +8,14 @@ const [, owner, repo] = location.pathname.split("/").filter(Boolean);
 const detail = Boolean(owner && repo);
 const query = new URLSearchParams(location.search);
 const graph = detail && query.get("view") === "graph";
+const graphFile = graph && query.get("file");
+const reviewQuery = new URLSearchParams(query);
+reviewQuery.delete("view");
+reviewQuery.delete("file");
+const reviewHref = location.pathname + (reviewQuery.size ? "?" + reviewQuery : "");
+const fullGraphQuery = new URLSearchParams(graph ? reviewQuery : undefined);
+fullGraphQuery.set("view", "graph");
+const fullGraphHref = location.pathname + "?" + fullGraphQuery;
 let page = Math.max(1, parseInt(query.get("page"), 10) || 1);
 let cursor = query.get("cursor");
 let pending;
@@ -226,6 +234,12 @@ function suggestion(item) {
     github.rel = "noopener noreferrer";
     actions.append(github);
   }
+  if (item.file_path?.endsWith(".py")) {
+    const params = parameters(cursor, page);
+    params.set("view", "graph");
+    params.set("file", item.file_path);
+    actions.append(link("View in graph", "?" + params, "external"));
+  }
   if (item.status === "open") {
     actions.append(button("Mark applied", () => updateStatus(article, item.id, "applied"), "primary"),
       button("Dismiss", () => updateStatus(article, item.id, "dismissed")));
@@ -307,7 +321,7 @@ async function load(focusId) {
     notice.textContent = "";
     if (graph) {
       const {renderGraph} = await import("/dashboard-assets/graph.js");
-      renderGraph(results, data, owner, repo);
+      renderGraph(results, data, owner, repo, {file:graphFile, clearHref:fullGraphHref});
     } else if (detail) {
       suggestions(data);
     } else {
@@ -334,8 +348,8 @@ if (detail) {
   heading.textContent = name;
   document.querySelector("#back").hidden = false;
   document.querySelector("#views").hidden = false;
-  document.querySelector("#fixes-view").href = location.pathname;
-  document.querySelector("#graph-view").href = location.pathname + "?view=graph";
+  document.querySelector("#fixes-view").href = graph ? reviewHref : location.pathname;
+  document.querySelector("#graph-view").href = fullGraphHref;
   document.querySelector(graph ? "#graph-view" : "#fixes-view").setAttribute("aria-current", "page");
   filters.hidden = graph;
   for (const select of filters.querySelectorAll("select")) {

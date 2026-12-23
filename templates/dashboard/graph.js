@@ -167,7 +167,21 @@ export function startDrag(root, visible, clearance = 28) {
   };
 }
 
-export function renderGraph(root, data, owner, repo) {
+export function renderGraph(root, data, owner, repo, {file, clearHref} = {}) {
+  let clearFilter;
+  if (file) {
+    clearFilter = el("a", "Clear file filter");
+    clearFilter.href = clearHref;
+    if (!data.nodes.some(node => node.file === file)) {
+      const empty = el("section", "", "message");
+      const reason = data.commit_sha
+        ? "No functions were found for this path in the indexed snapshot."
+        : "There is no indexed snapshot available yet.";
+      empty.append(el("h2", "File not indexed"), el("p", file + " — " + reason), clearFilter);
+      root.append(empty);
+      return;
+    }
+  }
   if (!data.nodes.length) {
     const empty = el("section", "", "message");
     empty.append(el("h2", data.commit_sha ? "No Python functions found" : "No index available yet"),
@@ -177,6 +191,7 @@ export function renderGraph(root, data, owner, repo) {
   }
   const {nodes, edges} = network(data);
   const ranked = [...nodes].sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id));
+  const listed = file ? ranked.filter(node => node.file === file) : ranked;
   const layout = el("section", "", "graph");
   const stage = el("div", "", "graph-stage");
   const canvas = el("canvas");
@@ -187,7 +202,7 @@ export function renderGraph(root, data, owner, repo) {
   const sidebar = el("div", "", "graph-panel");
   const search = el("input");
   search.type = "search";
-  search.placeholder = "Find a function or file";
+  search.placeholder = file ? "Find a function in this file" : "Find a function or file";
   search.setAttribute("aria-label", search.placeholder);
   const panel = el("div", "", "graph-info");
   const stats = el("div", "Arranging functions…", "graph-stats");
@@ -365,7 +380,9 @@ export function renderGraph(root, data, owner, repo) {
         + "/" + node.file.split("/").map(encodeURIComponent).join("/") + "#L" + node.line;
       source.target = "_blank";
       source.rel = "noopener noreferrer";
-      panel.append(control("← All functions", showList), el("h2", node.qualname));
+      panel.append(control(file ? "← File functions" : "← All functions", showList));
+      if (file) panel.append(clearFilter);
+      panel.append(el("h2", node.qualname));
       if (node.file) panel.append(source);
       list("Called by", node.callers);
       list("Calls", node.calls);
@@ -379,7 +396,8 @@ export function renderGraph(root, data, owner, repo) {
     selected = hover = null;
     close.hidden = panel.hidden = false;
     panel.replaceChildren();
-    const matches = ranked.filter(node => (node.id + " " + node.file).toLowerCase().includes(term));
+    if (file) panel.append(el("h2", file), clearFilter);
+    const matches = listed.filter(node => (file ? node.id : node.id + " " + node.file).toLowerCase().includes(term));
     list(term ? "Matches" : "Functions", new Set(matches));
     if (!matches.length) panel.append(el("p", "No matching functions."));
     panel.scrollTop = 0;
@@ -502,6 +520,7 @@ export function renderGraph(root, data, owner, repo) {
     else {
       updateVisible();
       fit();
+      if (file) showList();
       layout.inert = false;
     }
   }

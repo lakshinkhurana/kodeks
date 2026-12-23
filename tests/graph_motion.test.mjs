@@ -62,7 +62,7 @@ test("isolated functions can be moved without starting an animation loop", () =>
   assert.equal(root.y, 30);
 });
 
-test("dragging on the canvas moves only the connected group", t => {
+function graphBrowser(t) {
   const frames = [];
   const circles = [];
   const context = {
@@ -74,10 +74,11 @@ test("dragging on the canvas moves only the connected group", t => {
   const elements = [];
   function createElement(tag) {
     const element = {
-      tag, isConnected:true, clientWidth:900, clientHeight:600, children:[],
+      tag, value:"", isConnected:true, clientWidth:900, clientHeight:600, children:[],
       append(...items) {this.children.push(...items);},
+      replaceChildren() {this.children = [];},
       getContext() {return context;},
-      addEventListener() {}, setPointerCapture() {}, setAttribute() {}
+      addEventListener() {}, setPointerCapture() {}, setAttribute() {}, focus() {}
     };
     elements.push(element);
     return element;
@@ -104,6 +105,11 @@ test("dragging on the canvas moves only the connected group", t => {
       frames.shift()();
     }
   }
+  return {createElement, elements, circles, flush};
+}
+
+test("dragging on the canvas moves only the connected group", t => {
+  const {createElement, elements, circles, flush} = graphBrowser(t);
   const nodes = ["a","b","c","d","e","f"].map(id => ({id,name:id}));
   const edges = ["ab","bc","de"].map(([source,target]) => ({source,target}));
   renderGraph(createElement("div"), {nodes,edges,commit_sha:"abc1234"}, "org", "repo");
@@ -152,4 +158,51 @@ test("moving a dragged node onto an unlinked node separates them", () => {
   motion.move(40, 0);
   settle(motion);
   assert(Math.hypot(root.x - other.x, root.y - other.y) >= 12);
+});
+
+test("a file graph shows only exact-path functions, including isolated ones", t => {
+  const {createElement, elements, circles, flush} = graphBrowser(t);
+  const file = "pkg/sub & #/foo.py";
+  const clearHref = "/dashboard/org/repo?severity=high&view=graph";
+  const nodes = [
+    ["inside", file], ["isolated", file], ["outside", "pkg/foo.py"],
+    ["nested", "nested/" + file], ["different_case", file.toUpperCase()]
+  ].map(([id, path]) => ({id, name:id, qualname:id, file:path, line:34}));
+  const edges = [{source:"inside", target:"outside"}, {source:"outside", target:"nested"}];
+
+  renderGraph(createElement("div"), {nodes, edges, commit_sha:"abc1234"}, "org", "repo", {file, clearHref});
+  flush();
+
+  assert.equal(circles.length, 3);
+  assert.equal(elements.find(el => el.className === "graph-stats").textContent, "3 functions · 2 links");
+  const info = elements.find(el => el.className === "graph-info");
+  assert.equal(info.hidden, false);
+  assert.equal(info.children[0].textContent, file);
+  assert.equal(info.children[1].href, clearHref);
+  const group = info.children[2];
+  assert.deepEqual(group.children.slice(1).map(el => el.textContent), ["inside", "isolated"]);
+
+  group.children[1].onclick();
+  assert.equal(info.children.find(el => el.target === "_blank").href,
+    "https://github.com/org/repo/blob/abc1234/pkg/sub%20%26%20%23/foo.py#L34");
+  const calls = info.children.filter(el => el.tag === "section")[1];
+  assert.equal(calls.children[0].textContent, "Calls · 1");
+  calls.children[1].onclick();
+  assert.equal(info.children.find(el => el.tag === "h2").textContent, "outside");
+  info.children[0].onclick();
+  assert.equal(info.children[0].textContent, file);
+  elements.find(el => el.className === "graph-close").onclick();
+  assert.equal(info.hidden, true);
+});
+
+test("a missing file explains the snapshot and lets the user clear the filter", t => {
+  const {createElement} = graphBrowser(t);
+  const file = "new/<file>.py";
+  const clearHref = "/dashboard/org/repo?view=graph";
+  const root = createElement("div");
+  renderGraph(root, {nodes:[], edges:[], commit_sha:"abc1234"}, "org", "repo", {file, clearHref});
+  const [heading, detail, clear] = root.children[0].children;
+  assert.equal(heading.textContent, "File not indexed");
+  assert.match(detail.textContent, /new\/<file>\.py.*indexed snapshot/);
+  assert.equal(clear.href, clearHref);
 });
