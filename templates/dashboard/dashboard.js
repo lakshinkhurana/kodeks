@@ -70,23 +70,95 @@ function repositories(repos) {
       link("Install Kodeks ↗", "https://github.com/apps/kodeksByLakshin", "primary"));
     return;
   }
+  const toolbar = element("div", null, "repo-toolbar");
+  const searchLabel = element("label", "Find a repository");
+  const search = element("input");
+  search.type = "search";
+  search.placeholder = "Owner or repository";
+  search.value = query.get("q") || "";
+  searchLabel.append(search);
+
+  const sortLabel = element("label", "Sort by");
+  const sort = element("select");
+  for (const [value, label] of [["name", "Name"], ["open", "Most open fixes"], ["recent", "Last reviewed"]]) {
+    const option = element("option", label);
+    option.value = value;
+    sort.append(option);
+  }
+  sort.value = query.get("sort") || "name";
+  if (sort.selectedIndex < 0) sort.value = "name";
+  sortLabel.append(sort);
+  toolbar.append(searchLabel, sortLabel);
+
+  const feedback = element("p", null, "repo-status");
+  feedback.setAttribute("role", "status");
+  const list = element("div", null, "repo-list");
   const columns = element("div", null, "column-labels");
   columns.append(element("span", "Repository"), element("span", "Open fixes"), element("span", "Last review"));
-  results.append(columns);
-  for (const {full_name, open_count, last_review_at} of repos) {
-    const [org, name] = full_name.split("/");
-    const row = link("", "/dashboard/" + encodeURIComponent(org) + "/" + encodeURIComponent(name), "repo");
-    const title = element("span", null, "repo-name");
-    title.append(element("span", org + " / ", "owner"), name);
-    const count = element("span", open_count, open_count ? "count active" : "count");
-    count.append(element("span", open_count === 1 ? " open fix" : " open fixes", "mobile"));
-    const reviewed = element("span", null, "date");
-    if (last_review_at) reviewed.append(element("span", "Reviewed ", "mobile"));
-    reviewed.append(timestamp(last_review_at));
-    row.setAttribute("aria-label", full_name + ", " + count.textContent + ", " + reviewed.textContent);
-    row.append(title, count, reviewed, element("span", "→", "arrow"));
-    results.append(row);
+  results.append(toolbar, feedback, list);
+
+  const names = new Intl.Collator(undefined, {sensitivity:"base"});
+  const compareName = (a, b) => names.compare(a.full_name, b.full_name);
+  const reviewTime = item => item.last_review_at ? Date.parse(item.last_review_at) : -Infinity;
+  const compare = {
+    name: compareName,
+    open: (a, b) => b.open_count - a.open_count || compareName(a, b),
+    recent: (a, b) => {
+      const first = reviewTime(a);
+      const second = reviewTime(b);
+      return first === second ? compareName(a, b) : second - first;
+    }
+  };
+
+  function render() {
+    const term = search.value.trim().toLowerCase().replace(/\s*\/\s*/g, "/");
+    const matching = repos.filter(item => item.full_name.toLowerCase().includes(term)).sort(compare[sort.value]);
+    feedback.textContent = matching.length + " of " + repos.length + (repos.length === 1 ? " repository" : " repositories");
+    if (!matching.length) {
+      const empty = element("section", null, "message");
+      empty.append(element("h2", "No matching repositories"),
+        element("p", "Try a different owner or repository name."),
+        button("Reset filters", () => {
+          search.value = "";
+          sort.value = "name";
+          update();
+          search.focus();
+        }));
+      list.replaceChildren(empty);
+      return;
+    }
+    list.replaceChildren(columns);
+    for (const item of matching) list.append(repositoryRow(item));
   }
+
+  function update() {
+    const url = new URL(location.href);
+    if (search.value.trim()) url.searchParams.set("q", search.value.trim());
+    else url.searchParams.delete("q");
+    if (sort.value !== "name") url.searchParams.set("sort", sort.value);
+    else url.searchParams.delete("sort");
+    history.replaceState(history.state, "", url);
+    render();
+  }
+
+  search.addEventListener("input", update);
+  sort.addEventListener("change", update);
+  render();
+}
+
+function repositoryRow({full_name, open_count, last_review_at}) {
+  const [org, name] = full_name.split("/");
+  const row = link("", "/dashboard/" + encodeURIComponent(org) + "/" + encodeURIComponent(name), "repo");
+  const title = element("span", null, "repo-name");
+  title.append(element("span", org + " / ", "owner"), name);
+  const count = element("span", open_count, open_count ? "count active" : "count");
+  count.append(element("span", open_count === 1 ? " open fix" : " open fixes", "mobile"));
+  const reviewed = element("span", null, "date");
+  if (last_review_at) reviewed.append(element("span", "Reviewed ", "mobile"));
+  reviewed.append(timestamp(last_review_at));
+  row.setAttribute("aria-label", full_name + ", " + count.textContent + ", " + reviewed.textContent);
+  row.append(title, count, reviewed, element("span", "→", "arrow"));
+  return row;
 }
 
 function patchView(patch) {
