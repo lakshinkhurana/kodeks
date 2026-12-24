@@ -34,3 +34,7 @@ tests/*
 !/frontend/tsconfig.json
 docker.env
 
+# Cloudflare Worker
+.dev.vars*
+.wrangler/
+edge/.env*

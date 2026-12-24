@@ -17,6 +17,10 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test edge/test/*.test.mjs
   frontend:
     runs-on: ubuntu-latest
     defaults:

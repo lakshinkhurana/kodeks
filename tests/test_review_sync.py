@@ -28,7 +28,7 @@ class ReviewSyncTests(unittest.TestCase):
         self.enterContext(patch("reviewer.get_installation_token", return_value="temporary-token"))
         self.token = self.enterContext(patch("core.review_sync.get_installation_token", return_value="fresh-token"))
         self.enterContext(patch("reviewer.fetch_pr_diff", return_value="+++ b/x.py\n@@ -0,0 +1 @@\n+value"))
-        self.enterContext(patch("reviewer._get_sot_context", return_value=""))
+        self.sot_context = self.enterContext(patch("reviewer._get_sot_context", return_value=""))
         self.enterContext(patch("reviewer.get_pr_base_sha", return_value="base"))
         self.enterContext(patch("reviewer.find_review", return_value=None))
         self.enterContext(patch("reviewer.send_review_email"))
@@ -125,5 +125,6 @@ class ReviewSyncTests(unittest.TestCase):
     def test_legacy_job_uses_base_repository_id(self):
         with patch("reviewer.get_pr_base", return_value={"sha": "base", "repo": {"id": 99}}):
             self.assertTrue(self.run_review(repo_id=None).success)
+        self.assertEqual(self.sot_context.call_args.kwargs["repo_id"], 99)
         self.assertEqual(self.db.suggestions.find_one()["repo_id"], 99)
         self.assertIsNone(self.db.pending_reviews.find_one())

@@ -1,0 +1,22 @@
+name = "kodeks-webhook"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = true
+preview_urls = false
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+RELAY_URL = "https://kodeks-api-fr0d.onrender.com/webhook/relay"
+
+[[queues.producers]]
+binding = "EVENTS"
+queue = "kodeks-webhooks"
+
+[[queues.consumers]]
+queue = "kodeks-webhooks"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 36
+dead_letter_queue = "kodeks-webhooks-failed"

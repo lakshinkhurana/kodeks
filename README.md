@@ -20,7 +20,10 @@ KODEKS operates on an asynchronous, event-driven pipeline designed for sub-secon
 
 ```mermaid
 flowchart TD
-    GH[GitHub Pull Request Event] -->|HMAC-SHA256 Signed Webhook| API[FastAPI Webhook Gateway]
+    GH[GitHub Webhook Event] -->|Direct HMAC-SHA256 /webhook| API[FastAPI Webhook Gateway]
+    GH -->|Optional Edge /webhook| EDGE["Cloudflare Worker and Queue"]
+    EDGE -->|KODEKS_RELAY_SECRET /webhook/relay| API
+    EDGE -->|Immediate 202 Accepted| GH
     API -->|Immediate 202 Accepted| GH
     API -->|Async Background Task| WORKER[Review Pipeline Worker]
 
@@ -61,11 +64,13 @@ flowchart TD
 * **Non-blocking Dispatch:** Accepts verified GitHub events into the review queue before responding with HTTP `202 Accepted`.
 * **JWT Token Exchange (`core/github_auth.py`):** Generates short-lived RS256 JWT tokens using the GitHub App's private `.pem` key to obtain scoped installation access tokens.
 
+For deployments that buffer deliveries ahead of Render cold starts, an optional Cloudflare Worker relay (`edge/`) accepts `POST /webhook` with its own `GITHUB_WEBHOOK_SECRET`, queues compact event metadata, and returns HTTP `202` before forwarding signed metadata with `KODEKS_RELAY_SECRET` to FastAPI `POST /webhook/relay`. That relay path requires `KODEKS_QUEUE_MONGODB_URI` on Render while direct `POST /webhook` stays active for fallback or rollback. See [edge/README.md](edge/README.md) for deployment, verification, and rollback steps.
+
 The service runs two jobs at a time across reviews and default-branch indexing. Set `KODEKS_QUEUE_MONGODB_URI` to enable the durable review queue. It uses the URI's database, or `kodeks` by default, and stores job identifiers and status in `review_jobs`. It retries transient GitHub read and model failures up to three total attempts and retains terminal jobs for seven days. Use a dedicated database user with access to that database.
 
 Without that URI, the queue holds up to 100 waiting jobs in memory. Pending in-memory jobs can be lost on restart. A full queue or storage outage returns HTTP 503. GitHub records failed deliveries and [requires explicit redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
 
-The scheduled GitHub health workflow polls `/review-healthz` for 80 or more waiting jobs, a review failure in the past 20 minutes, or a queue storage outage. Use the workflow run and Render logs to investigate.
+The Cloudflare Worker independently checks Render `/healthz` then `/review-healthz` every five minutes. GitHub Actions (`.github/workflows/render-health.yml`) serves as a separate backup health monitor and failure notification channel via Worker `/backend/healthz` and `/backend/review-healthz` URLs in `lakshinkhurana/kodeks` (with `KODEKS_RENDER_URL` fallback on forks). `/review-healthz` reports degraded health for 80 or more waiting jobs, a review failure in the past 20 minutes, or a queue storage outage. Uptime is not guaranteed, and GitHub does not report every Cloudflare check failure. See [edge/README.md](edge/README.md) for Worker health routing, scheduling limits, and probe rollback via `KODEKS_HEALTH_BASE_URL`, and use Cloudflare Cron Events, workflow runs, and Render logs to investigate failures.
 
 Reviews post advisory comments by default. Set `KODEKS_ALLOW_BOT_APPROVALS=true` to opt into formal approvals for clean reviews with repository context. See [review data handling](docs/data-handling.md) before enabling the app on private repositories.
 
