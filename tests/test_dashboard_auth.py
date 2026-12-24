@@ -44,11 +44,14 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def begin(self):
         response = await self.client.get("/login/github")
+        self.assertEqual(response.status_code, 307)
         location = urlsplit(response.headers["location"])
         self.assertEqual(location.hostname, "github.com")
+        self.assertEqual(location.path, "/login/oauth/authorize")
         query = parse_qs(location.query)
         self.assertEqual(query["redirect_uri"], [ORIGIN + "/auth/callback"])
         self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(query["prompt"], ["select_account"])
         self.assertNotIn("client-secret", location.query)
         self.challenge = query["code_challenge"][0]
         return {"state": query["state"][0], "code": "test-code"}
@@ -87,6 +90,18 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["location"], "/login")
         self.assertNotIn(auth.SESSION, self.client.cookies)
         self.assertIsNone(self.db.dashboard_sessions.find_one())
+        reauth = await self.begin()
+        self.assertNotEqual(reauth["state"], params["state"])
+        self.assertEqual((await self.client.get("/auth/callback", params=reauth)).status_code, 303)
+        self.assertEqual((await self.client.get("/login")).headers["location"], "/dashboard")
+        self.assertIn(auth.SESSION, self.client.cookies)
+        self.assertIsNotNone(self.db.dashboard_sessions.find_one())
+        response = await self.client.post("/logout", headers={"Origin": ORIGIN})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/login")
+        self.assertNotIn(auth.SESSION, self.client.cookies)
+        self.assertIsNone(self.db.dashboard_sessions.find_one())
+        self.assertNotEqual((await self.begin())["state"], reauth["state"])
 
     async def test_one_time_state_is_bound_to_the_browser(self):
         params = await self.begin()
@@ -155,6 +170,7 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
             query = parse_qs(urlsplit(begin.headers["location"]).query)
             self.assertEqual(query["redirect_uri"], [callback_url])
             self.assertEqual(query["code_challenge_method"], ["S256"])
+            self.assertEqual(query["prompt"], ["select_account"])
             # httpx does not implement the browser Secure-cookie exception for localhost.
             response = await self.client.get(
                 callback_url, params={"state": query["state"][0], "code": "test-code"},

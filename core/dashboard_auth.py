@@ -168,7 +168,8 @@ def begin_login(request: Request):
         "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
     })
     query = urlencode({"client_id": client_id, "redirect_uri": callback, "state": state,
-                       "code_challenge": challenge, "code_challenge_method": "S256"})
+                       "code_challenge": challenge, "code_challenge_method": "S256",
+                       "prompt": "select_account"})
     response = RedirectResponse("https://github.com/login/oauth/authorize?" + query, headers=PRIVATE)
     response.set_cookie(LOGIN, browser, max_age=600, **COOKIE)
     return response
