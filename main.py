@@ -17,7 +17,7 @@ from starlette.requests import ClientDisconnect
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
-from core import review_sync
+from core import dashboard_auth, review_sync
 from core.dashboard_auth import optional_session, require_session, router as auth_router
 from core.dashboard_api import router as dashboard_api
 from core.dashboard_graph import router as dashboard_graph
@@ -93,9 +93,13 @@ def dashboard(request: Request):
     })
 
 
+_KODEKS_WEBSITE_URL = "https://lakshinkhurana.github.io/kodeks/"
+
+
 @app.get("/")
 async def index():
-    return FileResponse("templates/index.html")
+    target = dashboard_auth.LOCAL_ORIGIN + "/" if dashboard_auth._local_auth_enabled() else _KODEKS_WEBSITE_URL
+    return RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/healthz")

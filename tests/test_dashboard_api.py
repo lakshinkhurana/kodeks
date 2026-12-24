@@ -9,7 +9,7 @@ import httpx
 import mongomock
 from bson import ObjectId
 
-from core.dashboard_auth import SESSION
+from core.dashboard_auth import LOCAL_ORIGIN, SESSION
 from main import app
 
 ORIGIN = "https://kodeks.test"
@@ -232,6 +232,24 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(redirect.headers["location"], "/login")
         self.assertEqual((await self.client.get("/dashboard-assets/dashboard.js")).status_code, 401)
         self.assertEqual((await self.client.get("/login")).status_code, 200)
+
+    async def test_root_redirects_to_kodeks_website_or_local_landing(self):
+        self.client.cookies.clear()
+        response = await self.client.get(
+            "/",
+            params={"next": "https://evil.test"},
+            headers={"Host": "evil.test", "Origin": "https://evil.test", "X-Forwarded-Host": "evil.test"},
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "https://lakshinkhurana.github.io/kodeks/")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        with patch.dict(os.environ, {"KODEKS_LOCAL_AUTH": "1", "KODEKS_PUBLIC_URL": LOCAL_ORIGIN}):
+            os.environ.pop("RENDER", None)
+            os.environ.pop("RENDER_SERVICE_ID", None)
+            local = await self.client.get("/")
+        self.assertEqual(local.status_code, 303)
+        self.assertEqual(local.headers["location"], LOCAL_ORIGIN + "/")
+        self.assertEqual(local.headers["cache-control"], "no-store")
 
     async def test_rate_limit_preserves_session_and_expired_token_invalidates_it(self):
         self.error = httpx.Response(403, headers={"Retry-After": "24"})
