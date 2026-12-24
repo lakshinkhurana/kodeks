@@ -66,15 +66,18 @@ h1 { font:700 clamp(2rem,4.4vw,3.25rem)/1.13 var(--display); letter-spacing:-.04
 .welcome section { padding-left:2rem; border-left:2px solid var(--lime); max-width:27rem; }
 .welcome h1 { font-size:clamp(1.75rem,3.2vw,2.5rem); }
 .welcome p { color:#cfd6e4; margin:.85rem 0 1.8rem; max-width:34ch; }
-.welcome a { padding:.9rem 1.25rem; font-size:1rem; }
+.welcome .primary { padding:.9rem 1.25rem; font-size:1rem; }
+.website-link { color:var(--soft); font-size:.9rem; }
+.welcome .website-link { display:table; margin-top:1rem; padding-block:.35rem; }
 .wrap { width:min(100% - 3rem,66rem); margin:auto; }
 header { border-bottom:1px solid var(--rule); }
-.bar { display:flex; align-items:center; justify-content:space-between; min-height:4.5rem; }
+.bar { display:flex; align-items:center; justify-content:space-between; gap:.5rem; min-height:4.5rem; }
+.site-links { display:flex; flex-wrap:wrap; align-items:center; gap:.25rem .9rem; }
 .brand { color:#fff; font:800 1.1rem var(--display); letter-spacing:-.045em; }
 .brand::before { content:""; display:inline-block; width:7px; height:7px; margin-right:10px; background:var(--lime); }
 main.wrap { padding:clamp(2rem,6vw,5rem) 0 5rem; }
 #back { font-size:.9rem; color:var(--soft); }
-#back:hover,.external:hover,nav a:hover { color:var(--lime); }
+#back:hover,.external:hover,.website-link:hover,nav a:hover { color:var(--lime); }
 #back:not([hidden]) + h1 { margin-top:1rem; }
 #filters:not([hidden]) { display:flex; align-items:flex-end; gap:1rem; flex-wrap:wrap; margin-top:2rem; }
 label,.column-labels,.tag {

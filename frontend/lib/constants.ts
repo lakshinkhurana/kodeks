@@ -9,7 +9,7 @@ export const GITHUB_REPO_URL =
   process.env.NEXT_PUBLIC_GITHUB_REPO_URL || "https://github.com/lakshinkhurana/kodeks";
 
 export const DASHBOARD_URL =
-  (process.env.NEXT_PUBLIC_KODEKS_URL || "https://kodeks-api-fr0d.onrender.com").replace(/\/$/, "") + "/login";
+  (process.env.NEXT_PUBLIC_KODEKS_URL || "").replace(/\/$/, "") + "/login";
 
 export const SPEC_SECTIONS = {
   manifesto: "manifesto",

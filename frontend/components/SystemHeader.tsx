@@ -18,6 +18,7 @@ interface SystemHeaderProps {
 export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
   const menu = useRef<HTMLDetailsElement>(null);
   const navItem = "flex min-h-11 items-center rounded px-3 text-sm text-secondary-fixed transition-colors hover:bg-surface-container hover:text-primary-fixed";
+  const installLinkStyle = "min-h-11 items-center whitespace-nowrap rounded bg-primary-fixed px-3 text-sm font-semibold text-on-primary-fixed transition-colors hover:bg-primary";
   const navigation = (
     <>
       {sections.map(([href, label]) => (
@@ -31,7 +32,6 @@ export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
           onOpenSpec();
         }}>Spec</button>
       )}
-      <a href={DASHBOARD_URL} className={navItem}>Dashboard</a>
     </>
   );
 
@@ -57,11 +57,14 @@ export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
           >
             <GitFork size={18} aria-hidden="true" />
           </a>
+          <a href={DASHBOARD_URL} className={`${navItem} whitespace-nowrap font-semibold`}>
+            Sign in with GitHub
+          </a>
           <a
             href={GITHUB_APP_INSTALL_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex min-h-11 items-center whitespace-nowrap rounded bg-primary-fixed px-3 text-sm font-semibold text-on-primary-fixed transition-colors hover:bg-primary"
+            className={`${installLinkStyle} hidden sm:inline-flex`}
           >
             Install GitHub App
           </a>
@@ -81,6 +84,9 @@ export const SystemHeader: FC<SystemHeaderProps> = ({ onOpenSpec }) => {
             </summary>
             <nav aria-label="Mobile navigation" className="absolute inset-x-0 top-full grid max-h-[calc(100dvh-4rem)] overflow-y-auto border-b border-outline-variant bg-background p-3 shadow-xl">
               {navigation}
+              <a href={GITHUB_APP_INSTALL_URL} target="_blank" rel="noopener noreferrer" className={`${installLinkStyle} inline-flex sm:hidden`}>
+                Install GitHub App
+              </a>
               <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" className={`${navItem} gap-2`}>
                 <GitFork size={16} aria-hidden="true" />
                 GitHub repository
