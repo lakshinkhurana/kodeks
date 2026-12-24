@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -9,12 +10,18 @@ import time
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pymongo.errors import PyMongoError
 from starlette.requests import ClientDisconnect
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
+from core import dashboard_auth, review_sync
+from core.dashboard_auth import optional_session, require_session, router as auth_router
+from core.dashboard_api import router as dashboard_api
+from core.dashboard_graph import router as dashboard_graph
+from arch.sot.db import DatabaseConnectionError
 from anyio import to_thread
 
 load_dotenv()
@@ -35,17 +42,64 @@ async def lifespan(app: FastAPI):
         logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
     app.state.review_queue = ReviewQueue(durable)
     app.state.review_queue.start()
+    recovery = asyncio.create_task(review_sync.recovery_loop()) if review_sync.configured() else None
     try:
         yield
     finally:
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
         await app.state.review_queue.stop()
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(auth_router)
+app.include_router(dashboard_api)
+app.include_router(dashboard_graph)
+
+
+@app.exception_handler(DatabaseConnectionError)
+@app.exception_handler(PyMongoError)
+async def database_unavailable(request: Request, exc: Exception):
+    return JSONResponse({"detail": "Database temporarily unavailable"}, status_code=503,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dashboard-assets/dashboard.css", include_in_schema=False)
+def dashboard_css():
+    return FileResponse("templates/dashboard/dashboard.css")
+
+
+@app.get("/dashboard-assets/dashboard.js", dependencies=[Depends(require_session)], include_in_schema=False)
+def dashboard_js():
+    return FileResponse("templates/dashboard/dashboard.js", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/dashboard-assets/graph.js", dependencies=[Depends(require_session)], include_in_schema=False)
+def graph_js():
+    return FileResponse("templates/dashboard/graph.js", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/dashboard", include_in_schema=False)
+@app.get("/dashboard/{owner}/{name}", include_in_schema=False)
+def dashboard(request: Request):
+    if not optional_session(request):
+        return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+    return FileResponse("templates/dashboard/index.html", headers={
+        "Cache-Control": "private, no-store", "Referrer-Policy": "same-origin",
+        "Content-Security-Policy": "default-src 'self'; style-src 'self' https://fonts.googleapis.com; "
+                                   "font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; "
+                                   "base-uri 'none'; form-action 'self'",
+    })
+
+
+_KODEKS_WEBSITE_URL = "https://lakshinkhurana.github.io/kodeks/"
+
 
 @app.get("/")
 async def index():
-    return FileResponse("templates/index.html")
+    target = dashboard_auth.LOCAL_ORIGIN + "/" if dashboard_auth._local_auth_enabled() else _KODEKS_WEBSITE_URL
+    return RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/healthz")
@@ -273,14 +327,15 @@ def _validate_relay_event(envelope: dict[str, object]):
             return None
 
 
-def _dispatch_push(queue, installation_id, full_name, after_sha, default_branch):
+def _dispatch_push(queue, installation_id, full_name, after_sha, default_branch, *, repo_id=None):
     if queue is None:
         return JSONResponse({"status": "unavailable"}, status_code=503)
     owner, repo = full_name.split("/", 1)
     from reviewer import process_push_indexing
-    if not queue.submit(
-        process_push_indexing, (installation_id, owner, repo, after_sha, default_branch)
-    ):
+    args = (installation_id, owner, repo, after_sha, default_branch)
+    if repo_id is not None:
+        args += (repo_id,)
+    if not queue.submit(process_push_indexing, args):
         return JSONResponse({"status": "busy"}, status_code=503)
     logger.info("Accepted push on %s for %s @ %s", default_branch, full_name, after_sha[:7])
     return {"status": "accepted"}
@@ -295,12 +350,15 @@ async def _dispatch_pull_request(
     base_ref,
     action,
     *,
+    repo_id=None,
     require_durable: bool = False,
 ):
     if queue is None:
         return JSONResponse({"status": "unavailable"}, status_code=503)
     owner, repo = full_name.split("/", 1)
     args = (installation_id, owner, repo, pr_number, head_sha, base_ref)
+    if repo_id is not None:
+        args += (repo_id,)
     if require_durable and not queue.durable:
         return JSONResponse({"status": "unavailable"}, status_code=503)
     if queue.durable:
@@ -347,7 +405,8 @@ async def webhook(request: Request):
             installation_id = (payload.get("installation") or {}).get("id")
             if installation_id and full_name and after_sha and "/" in full_name:
                 return _dispatch_push(
-                    request.app.state.review_queue, installation_id, full_name, after_sha, default_branch
+                    request.app.state.review_queue, installation_id, full_name, after_sha, default_branch,
+                    repo_id=payload["repository"].get("id"),
                 )
         return {"status": "ignored"}
 
@@ -374,6 +433,7 @@ async def webhook(request: Request):
         head_sha,
         base_ref,
         action,
+        repo_id=payload["repository"].get("id"),
     )
 
 

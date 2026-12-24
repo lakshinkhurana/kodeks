@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import mongomock
+
 from arch.sot.db import DatabaseConnectionError, get_db, reset_db_client
 from arch.sot.migrate_json_to_nosql import migrate_file
 from arch.sot.models import (
@@ -182,6 +184,24 @@ class NoSQLStoreTests(unittest.TestCase):
         with patch.dict(os.environ, {"MONGODB_URI": "mongodb://invalid-host-that-does-not-exist:27017", "MONGODB_TIMEOUT_MS": "200"}):
             with self.assertRaises(DatabaseConnectionError):
                 get_db()
+
+    def test_database_uses_queue_database_only_without_separate_mongodb(self):
+        queue_uri = "mongodb://queue.example/review_queue"
+        sot_uri = "mongodb://sot.example/default_sot"
+        cases = (
+            (queue_uri, {}, queue_uri, "review_queue"),
+            ("mongodb://queue.example", {}, "mongodb://queue.example", "kodeks"),
+            (queue_uri, {"MONGODB_URI": sot_uri}, sot_uri, "separate_sot"),
+        )
+        for queue, config, expected_uri, expected_database in cases:
+            with self.subTest(queue=queue, config=config):
+                reset_db_client()
+                env = {"KODEKS_QUEUE_MONGODB_URI": queue, "MONGODB_DATABASE": "separate_sot", **config}
+                with patch.dict(os.environ, env, clear=True), patch(
+                    "arch.sot.db.pymongo.MongoClient", wraps=mongomock.MongoClient
+                ) as connect:
+                    self.assertEqual(get_db().name, expected_database)
+                    self.assertEqual(connect.call_args.args[0], expected_uri)
 
     def test_json_migration_roundtrip_and_idempotence(self):
         with tempfile.TemporaryDirectory() as tmp:

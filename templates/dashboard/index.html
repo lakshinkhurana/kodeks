@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <meta name="theme-color" content="#08090d">
+  <title>Repositories · Kodeks</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Syne:wght@700;800&amp;display=swap">
+  <link rel="stylesheet" href="/dashboard-assets/dashboard.css">
+  <script src="/dashboard-assets/dashboard.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="site-links">
+        <a class="brand" href="/dashboard" aria-label="Kodeks repositories">KODEKS</a>
+        <a class="website-link" href="/">Website</a>
+      </div>
+      <form class="account" method="post" action="/logout">
+        <span id="login"></span>
+        <button class="quiet">Sign out</button>
+      </form>
+    </div>
+  </header>
+  <main class="wrap">
+    <a id="back" href="/dashboard" hidden>← Repositories</a>
+    <h1 id="heading" tabindex="-1">Repositories</h1>
+    <nav id="views" hidden aria-label="Repository views">
+      <a id="fixes-view">Suggestions</a>
+      <a id="graph-view">Function graph</a>
+    </nav>
+    <form id="filters" hidden>
+      <label>Status
+        <select name="status">
+          <option value="">All statuses</option>
+          <option value="open">Open</option>
+          <option value="applied">Applied</option>
+          <option value="dismissed">Dismissed</option>
+        </select>
+      </label>
+      <label>Severity
+        <select name="severity">
+          <option value="">All severities</option>
+          <option value="critical">Critical</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+          <option value="info">Info</option>
+          <option value="unrated">Unrated</option>
+        </select>
+      </label>
+      <button type="reset" class="quiet">Clear filters</button>
+    </form>
+    <p id="notice" role="status"></p>
+    <div id="results"></div>
+    <noscript>Enable JavaScript to view your repositories and suggestions.</noscript>
+  </main>
+</body>
+</html>

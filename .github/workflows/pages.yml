@@ -27,6 +27,7 @@ jobs:
         working-directory: frontend
         env:
           KODEKS_STATIC_EXPORT: '1'
+          NEXT_PUBLIC_KODEKS_URL: ${{ vars.NEXT_PUBLIC_KODEKS_URL || 'https://kodeks-api-fr0d.onrender.com' }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:

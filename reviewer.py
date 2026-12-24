@@ -15,10 +15,12 @@ load_dotenv()
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import (
-    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base_sha,
+    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base, get_pr_base_sha,
     is_current_branch_head, is_transient_api_error, post_pr_comment,
 )
 from core.github_auth import get_installation_token
+from core.dashboard_store import SEVERITIES, record_published_review
+from core import review_sync
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ TIMEOUT_REVIEW_BODY = (
 )
 
 
-PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have exactly: file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Return [] when clean.
+PROMPT = """You are a senior software engineer reviewing a pull-request diff. Return only a valid JSON array of high-confidence actionable comments. Each comment must have file (repository-relative path), line (an added line in the diff, or 0/null if cross-file impact), and comment (concise guidance). Include a short title, severity (critical, high, medium, low, info), and suggested_patch (a minimal unified diff against the proposed code, without Markdown fences, or null if uncertain). Return [] when clean.
 
 Review Rules:
 1. Root-cause contract fidelity: Never recommend renaming presentation keys, variables, or caller contracts to match a broken callee return value. Fix the offending function definition.
@@ -98,8 +100,10 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
 
     if not isinstance(parsed, list):
         raise LLMResponseError("LLM review must be a JSON array")
+    required = {"file", "line", "comment"}
+    allowed = required | {"title", "severity", "suggested_patch"}
     for item in parsed:
-        if not isinstance(item, dict) or item.keys() != {"file", "line", "comment"}:
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
             raise LLMResponseError("LLM review contains an invalid finding")
         if not isinstance(item["file"], str) or not item["file"].strip():
             raise LLMResponseError("LLM finding needs a file path")
@@ -107,6 +111,12 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
             raise LLMResponseError("LLM finding has an invalid line number")
         if not isinstance(item["comment"], str) or not item["comment"].strip():
             raise LLMResponseError("LLM finding needs a comment")
+        if item.get("severity") not in SEVERITIES:
+            item.pop("severity", None)
+        for key, limit in (("title", 160), ("suggested_patch", 32768)):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                item.pop(key, None)
     return parsed
 
 
@@ -228,6 +238,7 @@ def _get_sot_context_unlocked(
     base_ref: str = "main",
     diff: str | None = None,
     base_sha: str | None = None,
+    repo_id: int | None = None,
 ) -> str | None:
     """Safely enrich review with SOT context projected against the base branch; fails open on any error."""
     try:
@@ -256,10 +267,11 @@ def _get_sot_context_unlocked(
         if local_repo_dir and (base_sha is None or local_sha == base_sha):
             local_sha = local_sha or "HEAD"
             logger.info("Indexing SOT for %s at %s from local checkout", repository, local_sha[:7])
-            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store)
+            index_repository(local_repo_dir, repository, commit_sha=local_sha, store=store, repo_id=repo_id)
         elif token:
             logger.info("Indexing SOT for %s from remote tarball @ %s", repository, base_ref)
-            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_sha or base_ref, store=store)
+            index_remote_repository_tarball(token, owner, repo_name, commit_sha=base_sha or base_ref,
+                                            store=store, repo_id=repo_id)
         else:
             logger.info("SOT unavailable for %s (no SOT file, local checkout, or token)", repository)
             return None
@@ -289,6 +301,7 @@ def process_push_indexing(
     repo: str,
     commit_sha: str,
     default_branch: str | None = None,
+    repo_id: int | None = None,
 ) -> None:
     """Indexes SOT on push to the repository default branch."""
     repository = f"{owner}/{repo}"
@@ -302,10 +315,10 @@ def process_push_indexing(
             store = get_default_store(repository)
             local_repo_dir = _resolve_local_repo_path(repo)
             if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
-                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store)
+                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
             else:
                 token = token or get_installation_token(installation_id)
-                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store)
+                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store, repo_id=repo_id)
             logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
         logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
@@ -323,9 +336,22 @@ def sendRequest(
     check_current: bool = False,
     retry_transient: bool = False,
     can_publish=None,
+    repo_id: int | None = None,
+    installation_id: int | None = None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
-    base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha) if check_current else None
+    sync_enabled = installation_id is not None and review_sync.configured()
+    base_sha = None
+    if check_current and sync_enabled and not repo_id:
+        # Jobs queued before repository IDs were recorded still carry the PR number.
+        base = get_pr_base(token, owner, repo, pr_number, head_sha)
+        if base:
+            base_sha = base["sha"]
+            repo_id = (base.get("repo") or {}).get("id")
+            if not repo_id:
+                return ReviewResult(success=False, error="Missing GitHub repository ID", retryable=True)
+    elif check_current:
+        base_sha = get_pr_base_sha(token, owner, repo, pr_number, head_sha)
     if check_current and not base_sha:
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
 
@@ -373,6 +399,8 @@ def sendRequest(
     changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
     if changed_files:
         base_version = {"base_sha": base_sha} if base_sha else {}
+        if repo_id is not None:
+            base_version["repo_id"] = repo_id
         sot_context = _get_sot_context(
             repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff, **base_version
         )
@@ -408,7 +436,8 @@ def sendRequest(
             )
         return result
 
-    valid_comments, general_findings = partition_review_comments(result.comments, diff)
+    published = []
+    valid_comments, general_findings = partition_review_comments(result.comments, diff, published=published)
 
     body = "### Kodeks Automated Review\n\n"
     if omitted_context:
@@ -425,6 +454,15 @@ def sendRequest(
         if sot_context and os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
             event = "APPROVE"
 
+    pending = None
+    if sync_enabled and repo_id:
+        try:
+            pending = review_sync.stage_review(installation_id, repo_id, repository, pr_number, head_sha, published)
+        except Exception as exc:
+            logger.warning("Could not stage review for %s (%s)", repository, type(exc).__name__)
+            return ReviewResult(success=False, error="Dashboard storage unavailable", retryable=True)
+        marker += "\n\n" + pending["marker"]
+
     review = create_pr_review(
         token, owner, repo, pr_number, head_sha, valid_comments, body=body + marker, event=event
     )
@@ -435,6 +473,13 @@ def sendRequest(
             comments=valid_comments,
         )
 
+    if pending:
+        try:
+            review_sync.finish_review(token, pending, review)
+        except Exception as exc:
+            logger.warning("Dashboard sync deferred for %s (%s)", pending["_id"], type(exc).__name__)
+    else:
+        record_published_review(token, repo_id, repository, pr_number, review, published)
     result.comments = valid_comments
     result.review_url = review.get("html_url") if isinstance(review, dict) else None
     result.email_sent = send_review_email(
@@ -454,6 +499,7 @@ def process_pull_request_review(
     pr_number: int,
     head_sha: str,
     base_ref: str = "main",
+    repo_id: int | None = None,
     *,
     retry_transient: bool = False,
     can_publish=None,
@@ -473,7 +519,7 @@ def process_pull_request_review(
     try:
         result = sendRequest(
             token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True,
-            retry_transient=retry_transient, can_publish=can_publish,
+            retry_transient=retry_transient, can_publish=can_publish, repo_id=repo_id, installation_id=installation_id,
         )
     except httpx.HTTPError as exc:
         logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)

@@ -28,6 +28,7 @@ data/repos/
 #tests
 tests/*
 !tests/*.py
+!tests/*.test.mjs
 !tests/fixtures_graph/
 *.json
 !/frontend/tsconfig.json

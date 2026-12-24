@@ -53,7 +53,8 @@ def changed_files_for_context(diff: str) -> list[str]:
     return list(paths)
 
 
-def partition_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20) -> tuple[list[dict[str, object]], list[str]]:
+def partition_review_comments(comments: list[dict[str, object]], diff: str, max_comments: int = 20,
+                              *, published=None) -> tuple[list[dict[str, object]], list[str]]:
     changed = changed_lines_by_file(diff)
     inline: list[dict[str, object]] = []
     general: list[str] = []
@@ -61,12 +62,16 @@ def partition_review_comments(comments: list[dict[str, object]], diff: str, max_
         path, line, body = comment.get("file"), comment.get("line"), comment.get("comment")
         if not isinstance(body, str) or not body.strip():
             continue
-        if isinstance(path, str) and isinstance(line, int) and line in changed.get(path, set()):
-            if len(inline) < max_comments:
-                inline.append({"path": path, "line": line, "side": "RIGHT", "body": body.strip()})
+        is_inline = isinstance(path, str) and isinstance(line, int) and line in changed.get(path, set())
+        if is_inline:
+            if len(inline) >= max_comments:
+                continue
+            inline.append({"path": path, "line": line, "side": "RIGHT", "body": body.strip()})
         else:
             loc = f" (`{path}:{line}`)" if path and line else f" (`{path}`)" if path else ""
             general.append(f"{body.strip()}{loc}")
+        if published is not None:
+            published.append((comment, is_inline))
     return inline, general
 
 

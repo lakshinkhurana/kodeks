@@ -22,6 +22,11 @@ def is_transient_api_error(exc: httpx.HTTPError) -> bool:
 
 
 def get_pr_base_sha(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> str | None:
+    base = get_pr_base(token, owner, repo, pr_number, head_sha)
+    return base["sha"] if base else None
+
+
+def get_pr_base(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> dict | None:
     response = httpx.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}", headers=_headers(token), timeout=30)
     response.raise_for_status()
     data = response.json()
@@ -40,7 +45,7 @@ def get_pr_base_sha(token: str, owner: str, repo: str, pr_number: int, head_sha:
     base = base_data.get("sha") if isinstance(base_data, dict) else None
     if not isinstance(base, str) or not base:
         raise ValueError("GitHub PR response omitted the base commit")
-    return base
+    return base_data
 
 
 def is_current_branch_head(token: str, owner: str, repo: str, branch: str, sha: str) -> bool:
@@ -115,6 +120,11 @@ def create_pr_review(
 
 
 def find_review(token: str, owner: str, repo: str, pr_number: int, head_sha: str, marker: str) -> str | None:
+    review = find_review_details(token, owner, repo, pr_number, head_sha, marker)
+    return review["html_url"] if review else None
+
+
+def find_review_details(token: str, owner: str, repo: str, pr_number: int, head_sha: str, marker: str) -> dict | None:
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
     for page in range(1, 11):
         response = httpx.get(url, params={"per_page": 100, "page": page}, headers=_headers(token), timeout=30)
@@ -125,7 +135,7 @@ def find_review(token: str, owner: str, repo: str, pr_number: int, head_sha: str
         for review in reviews:
             if (review.get("commit_id") == head_sha and (review.get("user") or {}).get("type") == "Bot"
                     and marker in (review.get("body") or "") and review.get("html_url")):
-                return review["html_url"]
+                return review
         if "next" not in response.links:
             return None
     raise ValueError("GitHub review list exceeds reconciliation budget")

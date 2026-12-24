@@ -206,6 +206,7 @@ class WebhookRelayTests(unittest.IsolatedAsyncioTestCase):
 
             # Direct /webhook keeps GitHub auth and extra GitHub fields, rejecting relay auth/headers.
             direct_payload = {**_pr_payload(), "sender": {"login": "octo"}}
+            direct_payload["repository"]["id"] = 123
             direct_body = json.dumps(direct_payload).encode("utf-8")
             reject_direct = await client.post(
                 "/webhook",
@@ -228,7 +229,7 @@ class WebhookRelayTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(accept_direct.status_code, 202)
             self.assertEqual(accept_direct.json(), {"status": "accepted"})
-            self.assertEqual(len(durable.submitted), 1)
+            self.assertEqual(durable.submitted, [(42, "octo-org", "hello-world", 7, _SHA40, "main", 123)])
 
             # Extra GitHub keys remain rejected on relay only.
             relay_extra = await self._post_relay(client, _relay_body(payload=direct_payload))
@@ -620,6 +621,20 @@ class WebhookRelayTests(unittest.IsolatedAsyncioTestCase):
                     args,
                     (42, "octo-org", "hello-world", _SHA64, "release/next"),
                 )
+
+    async def test_direct_push_preserves_repository_id(self):
+        queue = ReviewQueue()
+        payload = _push_payload()
+        payload["repository"]["id"] = 123
+        body = json.dumps(payload).encode("utf-8")
+        async with self._relay_client(queue=queue) as client:
+            response = await client.post("/webhook", content=body, headers={
+                "X-GitHub-Event": "push",
+                "X-Hub-Signature-256": _sign(body, _GITHUB_SECRET),
+            })
+        self.assertEqual(response.status_code, 202)
+        _, args, _ = queue.queue.get_nowait()
+        self.assertEqual(args, (42, "octo-org", "hello-world", _SHA40, "main", 123))
 
     async def test_relay_pr_lifespan_with_mocked_mongo_store(self):
         env = {

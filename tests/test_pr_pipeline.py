@@ -334,7 +334,7 @@ class PushWebhookTests(unittest.IsolatedAsyncioTestCase):
         payload = {
             "ref": ref,
             "after": "abc456def",
-            "repository": {"full_name": "owner/repo", "default_branch": "main"},
+            "repository": {"id": 42, "full_name": "owner/repo", "default_branch": "main"},
             "installation": {"id": 123},
         }
         body = json.dumps(payload).encode()
@@ -348,7 +348,7 @@ class PushWebhookTests(unittest.IsolatedAsyncioTestCase):
         with patch("reviewer.process_push_indexing") as mock_index:
             response = await self.post_push("refs/heads/main")
         self.assertEqual(response.status_code, 202)
-        mock_index.assert_called_once_with(123, "owner", "repo", "abc456def", "main")
+        mock_index.assert_called_once_with(123, "owner", "repo", "abc456def", "main", 42)
 
     async def test_push_to_feature_branch_is_ignored(self):
         with patch("reviewer.process_push_indexing") as mock_index:
