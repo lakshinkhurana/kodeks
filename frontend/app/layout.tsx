@@ -1,11 +1,31 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
+import { PUBLIC_SITE_URL } from "@/lib/constants";
 import "./globals.css";
 
+const SITE_NAME = "Kodeks";
+const SITE_TITLE = "AI Code Review for GitHub Pull Requests | Kodeks";
+const SITE_DESCRIPTION =
+  "Get automated GitHub pull request reviews with inline suggestions and Python call graph context.";
+
 export const metadata: Metadata = {
-  title: "Kodeks — AI code reviews for GitHub pull requests",
-  description:
-    "Get automated GitHub pull request reviews with inline findings and call-graph context for Python code.",
+  title: SITE_TITLE,
+  description: SITE_DESCRIPTION,
+  alternates: {
+    canonical: PUBLIC_SITE_URL,
+  },
+  openGraph: {
+    type: "website",
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    url: PUBLIC_SITE_URL,
+    siteName: SITE_NAME,
+  },
+  twitter: {
+    card: "summary",
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+  },
   icons: {
     icon: process.env.KODEKS_STATIC_EXPORT === "1" ? "/kodeks/window.svg" : "/window.svg",
   },
