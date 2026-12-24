@@ -12,10 +12,10 @@ export const HeroScene = () => (
     <div className="z-10 mx-auto w-full max-w-2xl border-l-2 border-primary-fixed bg-surface-container-lowest/85 p-4 shadow-2xl backdrop-blur-md sm:px-6">
       <h1 className="flex items-center gap-2 font-label-meta text-xs font-semibold uppercase tracking-[0.2em] text-primary-fixed">
         <span aria-hidden="true" className="size-2 shrink-0 bg-primary-fixed shadow-[0_0_8px_#d4ff00]" />
-        Code review, reconstructed.
+        AI code review for GitHub pull requests
       </h1>
       <p className="mt-2 text-sm leading-relaxed text-secondary-fixed sm:text-base">
-        Kodeks reviews GitHub pull requests using repository context and posts findings inline on the diff.
+        Kodeks posts inline findings on GitHub diffs. It uses Python call graphs for repository context.
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         <a

@@ -8,7 +8,7 @@
 
 **KODEKS** is an event-driven GitHub App that conducts context-aware, automated code reviews on pull requests. Unlike traditional AI review tools that evaluate code diffs in isolation, KODEKS combines **AST-based static code analysis** with **large language models (Google Gemini)** to provide architecturally grounded feedback, automated inline GitHub comments, and maintainer notification digests.
 
-[Walk through a Kodeks review across two Python files](https://lakshin-khurana.vercel.app/projects/kodeks/) and toggle between the suggested fix and the calling code.
+[Walk through a Kodeks review across two Python files](https://lakshin-khurana.vercel.app/projects/kodeks/) and toggle between the suggested fix and the calling code. Visit the [Kodeks AI code review landing page](https://lakshinkhurana.github.io/kodeks/).
 
 See [review data handling](docs/data-handling.md) before enabling reviews, especially for private repositories.
 
