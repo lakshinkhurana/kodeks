@@ -3,6 +3,7 @@ import { DASHBOARD_URL, GITHUB_APP_INSTALL_URL } from "@/lib/constants";
 const wordmark = "block select-none font-display-xl text-[clamp(3.5rem,16vw,6rem)] font-extrabold leading-none tracking-tighter md:text-[clamp(4.5rem,14vw,9rem)] lg:text-[clamp(6rem,17vw,16rem)]";
 
 const secondaryAction = "inline-flex min-h-11 items-center rounded border border-outline px-3 text-xs font-semibold text-primary transition-colors hover:border-primary-fixed hover:text-primary-fixed sm:text-sm";
+const signInAction = "inline-flex min-h-11 items-center whitespace-nowrap rounded border border-secondary-fixed bg-surface-container-low px-3 text-xs font-semibold text-primary transition-colors hover:border-primary-fixed hover:bg-surface-container hover:text-primary-fixed sm:text-sm";
 
 export const HeroScene = () => (
   <section id="hero" className="relative z-10 flex min-h-[calc(100svh-4rem)] flex-col justify-center gap-3 border-b border-outline-variant/60 px-4 py-10 sm:px-6 lg:px-8">
@@ -25,7 +26,7 @@ export const HeroScene = () => (
         >
           Install GitHub App
         </a>
-        <a href={DASHBOARD_URL} className={secondaryAction}>
+        <a href={DASHBOARD_URL} className={signInAction}>
           Sign in with GitHub
         </a>
         <a href="#review" className={secondaryAction}>
