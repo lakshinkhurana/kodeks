@@ -19,9 +19,21 @@ LOGIN = "__Host-kodeks-login"
 COOKIE = {"secure": True, "httponly": True, "samesite": "lax", "path": "/"}
 PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 SESSION_SECONDS = 8 * 3600
+LOCAL_ORIGIN = "http://localhost:3000"
+
+
+def _local_auth_enabled() -> bool:
+    return (
+        os.getenv("KODEKS_LOCAL_AUTH") == "1"
+        and os.getenv("KODEKS_PUBLIC_URL") == LOCAL_ORIGIN
+        and "RENDER" not in os.environ
+        and "RENDER_SERVICE_ID" not in os.environ
+    )
 
 
 def _origin() -> str:
+    if _local_auth_enabled():
+        return LOCAL_ORIGIN
     url = os.getenv("KODEKS_PUBLIC_URL", "").strip().rstrip("/")
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.path or parsed.query or parsed.fragment:
@@ -88,7 +100,14 @@ def login(request: Request):
 def begin_login():
     client_id = os.getenv("GITHUB_CLIENT_ID")
     if not client_id or not os.getenv("GITHUB_CLIENT_SECRET"):
-        raise HTTPException(503, "GitHub sign-in is not configured")
+        message = "<p>GitHub sign-in is not configured.</p>"
+        if _local_auth_enabled():
+            message += (
+                "<p>Set <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> "
+                "from your existing Kodeks GitHub App and add the callback URL "
+                f"<code>{LOCAL_ORIGIN}/auth/callback</code> to the app.</p>"
+            )
+        return HTMLResponse(f'{message}<a href="/login">Return to sign in</a>', status_code=503, headers=PRIVATE)
     callback = _origin() + "/auth/callback"
     state = secrets.token_urlsafe(32)
     browser = secrets.token_urlsafe(32)

@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from core import dashboard_auth as auth
 
 ORIGIN = "https://kodeks.test"
+LOCAL_ORIGIN = "http://localhost:3000"
 
 
 class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
@@ -23,9 +24,12 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(mocks.close)
         mocks.enter_context(patch.dict(os.environ, {
             "KODEKS_PUBLIC_URL": ORIGIN,
+            "KODEKS_LOCAL_AUTH": "0",
             "GITHUB_CLIENT_ID": "client",
             "GITHUB_CLIENT_SECRET": "client-secret",
         }))
+        os.environ.pop("RENDER", None)
+        os.environ.pop("RENDER_SERVICE_ID", None)
         mocks.enter_context(patch.object(auth, "get_dashboard_db", return_value=self.db))
         self.exchange = mocks.enter_context(patch.object(httpx, "post", return_value=httpx.Response(
             200, request=httpx.Request("POST", ORIGIN), json={"access_token": "private-token", "expires_in": 90}
@@ -105,3 +109,76 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Retry-After"], "42")
         self.assertIsNone(self.db.dashboard_sessions.find_one())
         self.assertIsNone(auth.github_rate_limit(httpx.Response(403, text="Access denied")))
+
+    async def test_http_origin_requires_exact_local_opt_in(self):
+        for origin, opt_in in (
+            (LOCAL_ORIGIN, "0"),
+            (LOCAL_ORIGIN, "true"),
+            ("http://localhost", "1"),
+            ("http://localhost:3001", "1"),
+            ("http://127.0.0.1:3000", "1"),
+            ("http://localhost.example:3000", "1"),
+            ("http://localhost:3000@other.test", "1"),
+            (LOCAL_ORIGIN + "/", "1"),
+            ("http://kodeks.test", "1"),
+        ):
+            with self.subTest(origin=origin, opt_in=opt_in), patch.dict(os.environ, {
+                "KODEKS_PUBLIC_URL": origin, "KODEKS_LOCAL_AUTH": opt_in,
+            }):
+                response = await self.client.get("/login/github")
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("set-cookie", response.headers)
+        self.assertEqual(self.db.dashboard_states.count_documents({}), 0)
+
+    async def test_render_disables_local_opt_in(self):
+        with patch.dict(os.environ, {"KODEKS_PUBLIC_URL": LOCAL_ORIGIN, "KODEKS_LOCAL_AUTH": "1"}):
+            for marker in ("RENDER", "RENDER_SERVICE_ID"):
+                with self.subTest(marker=marker), patch.dict(os.environ, {marker: "true"}):
+                    response = await self.client.get("/login/github")
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn("set-cookie", response.headers)
+        self.assertEqual(self.db.dashboard_states.count_documents({}), 0)
+
+    async def test_local_oauth_uses_exact_callback_and_secure_host_cookies(self):
+        callback_url = LOCAL_ORIGIN + "/auth/callback"
+        with patch.dict(os.environ, {"KODEKS_PUBLIC_URL": LOCAL_ORIGIN, "KODEKS_LOCAL_AUTH": "1"}):
+            begin = await self.client.get(LOCAL_ORIGIN + "/login/github")
+            self.assertEqual(begin.status_code, 307)
+            query = parse_qs(urlsplit(begin.headers["location"]).query)
+            self.assertEqual(query["redirect_uri"], [callback_url])
+            self.assertEqual(query["code_challenge_method"], ["S256"])
+            # httpx does not implement the browser Secure-cookie exception for localhost.
+            response = await self.client.get(
+                callback_url, params={"state": query["state"][0], "code": "test-code"},
+                headers={"Cookie": f"{auth.LOGIN}={begin.cookies[auth.LOGIN]}"},
+            )
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(response.headers["location"], "/dashboard")
+            self.assertEqual(self.exchange.call_args.kwargs["data"]["redirect_uri"], callback_url)
+            self.assertEqual((await self.client.post("/logout", headers={"Origin": ORIGIN})).status_code, 403)
+            self.assertEqual((await self.client.post("/logout", headers={"Origin": LOCAL_ORIGIN})).status_code, 303)
+
+        for headers, name in ((begin.headers, auth.LOGIN), (response.headers, auth.SESSION)):
+            cookie = next(value for value in headers.get_list("set-cookie") if value.startswith(name + "="))
+            for attribute in ("HttpOnly", "Secure", "SameSite=lax", "Path=/"):
+                self.assertIn(attribute, cookie)
+            self.assertNotIn("Domain=", cookie)
+
+    async def test_missing_oauth_setup_returns_html_and_limits_local_instructions(self):
+        for environment, local in (
+            ({}, False),
+            ({"KODEKS_PUBLIC_URL": LOCAL_ORIGIN}, False),
+            ({"KODEKS_PUBLIC_URL": LOCAL_ORIGIN, "KODEKS_LOCAL_AUTH": "1"}, True),
+            ({"KODEKS_PUBLIC_URL": LOCAL_ORIGIN, "KODEKS_LOCAL_AUTH": "1", "RENDER": "true"}, False),
+        ):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                for missing in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"):
+                    with self.subTest(missing=missing), patch.dict(os.environ, {missing: ""}):
+                        response = await self.client.get("/login/github")
+                        self.assertEqual(response.status_code, 503)
+                        self.assertIn("text/html", response.headers["content-type"])
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                        self.assertIn('href="/login"', response.text)
+                        for detail in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", LOCAL_ORIGIN + "/auth/callback"):
+                            self.assertEqual(detail in response.text, local)
+        self.assertEqual(self.db.dashboard_states.count_documents({}), 0)
