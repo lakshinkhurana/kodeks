@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import threading
 import time
 import unittest
@@ -105,18 +106,48 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         queue.start()
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                self.assertEqual((await client.get("/review-healthz")).json(), {"status": "ok"})
-                queue.submit(lambda: ReviewResult(success=False, skipped=True), (), key="skip")
-                await queue.queue.join()
-                self.assertEqual((await client.get("/review-healthz")).status_code, 200)
                 class Offline:
                     def health(self):
                         raise RuntimeError("secret")
-                queue.durable = Offline()
-                response = await client.get("/review-healthz")
-                self.assertEqual(response.json(), {"status": "degraded", "reason": "store_unavailable"})
-                queue.durable = None
+
+                class StubHealth:
+                    def __init__(self, reason):
+                        self.reason = reason
+
+                    def health(self):
+                        return self.reason
+
+                with self.assertLogs(level="INFO") as logs:
+                    self.assertEqual((await client.get("/review-healthz?token=query-marker")).json(), {"status": "ok"})
+                    queue.submit(lambda: ReviewResult(success=False, skipped=True), (), key="skip")
+                    await queue.queue.join()
+                    self.assertEqual((await client.get("/review-healthz")).status_code, 200)
+                    queue.durable = Offline()
+                    response = await client.get("/review-healthz?token=query-marker")
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.json(), {"status": "degraded", "reason": "store_unavailable"})
+                    for reason in ("backlog", "recent_failure", "raw-error-marker"):
+                        queue.durable = StubHealth(reason)
+                        resp = await client.get("/review-healthz")
+                        self.assertEqual(resp.status_code, 503)
+                        self.assertEqual(resp.json(), {"status": "degraded", "reason": reason})
+                    queue.durable = None
+                self.assertEqual(
+                    [(r.name, r.levelno, r.getMessage()) for r in logs.records],
+                    [
+                        ("main", logging.INFO, "Review health check passed"),
+                        ("main", logging.INFO, "Review health check passed"),
+                        ("main", logging.WARNING, "Review health check failed: store_unavailable"),
+                        ("main", logging.WARNING, "Review health check failed: backlog"),
+                        ("main", logging.WARNING, "Review health check failed: recent_failure"),
+                        ("main", logging.WARNING, "Review health check failed: unknown"),
+                    ],
+                )
+                joined = "\n".join(logs.output)
+                for marker in ("query-marker", "secret", "raw-error-marker"):
+                    self.assertNotIn(marker, joined)
         finally:
+            queue.durable = None
             await queue.stop()
 
     def test_push_skips_stale_branch(self):
