@@ -26,6 +26,7 @@ from anyio import to_thread
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
@@ -107,6 +108,13 @@ async def healthz():
     return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
+_REVIEW_HEALTH_REASONS = {
+    "backlog": "backlog",
+    "recent_failure": "recent_failure",
+    "store_unavailable": "store_unavailable",
+}
+
+
 @app.get("/review-healthz")
 async def review_healthz(request: Request):
     queue = request.app.state.review_queue
@@ -120,6 +128,11 @@ async def review_healthz(request: Request):
             reason = await to_thread.run_sync(queue.durable.health) or reason
         except Exception:
             reason = "store_unavailable"
+    if reason:
+        safe_reason = _REVIEW_HEALTH_REASONS.get(reason, "unknown") if isinstance(reason, str) else "unknown"
+        logger.warning("Review health check failed: %s", safe_reason)
+    else:
+        logger.info("Review health check passed")
     body = {"status": "degraded", "reason": reason} if reason else {"status": "ok"}
     return JSONResponse(body, status_code=503 if reason else 200, headers={"Cache-Control": "no-store"})
 

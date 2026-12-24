@@ -286,7 +286,12 @@ def _get_sot_context_unlocked(
         return context
 
     except Exception as exc:
-        logger.warning("SOT enrichment failed gracefully: %s", exc)
+        response = getattr(exc, "response", None) if isinstance(exc, httpx.HTTPStatusError) else None
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            logger.warning("SOT enrichment failed gracefully (%s, status=%d)", type(exc).__name__, int(status))
+        else:
+            logger.warning("SOT enrichment failed gracefully (%s)", type(exc).__name__)
         return None
 
 
@@ -321,7 +326,17 @@ def process_push_indexing(
                 index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store, repo_id=repo_id)
             logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
-        logger.warning("Push SOT indexing failed for %s: %s", repository, exc)
+        response = getattr(exc, "response", None) if isinstance(exc, httpx.HTTPStatusError) else None
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            logger.warning(
+                "Push SOT indexing failed for %s (%s, status=%d)",
+                repository,
+                type(exc).__name__,
+                int(status),
+            )
+        else:
+            logger.warning("Push SOT indexing failed for %s (%s)", repository, type(exc).__name__)
 
 
 def sendRequest(
