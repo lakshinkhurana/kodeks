@@ -10,4 +10,4 @@ fi
 : "${URL:?Set URL in Render}"
 : "${AI_AGENT_KEY:?Set AI_AGENT_KEY in Render}"
 
-exec python -m uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}"
+exec python -m uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --no-access-log

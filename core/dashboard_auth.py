@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import logging
 import os
 import secrets
 import time
@@ -17,9 +18,60 @@ router = APIRouter()
 SESSION = "__Host-kodeks-session"
 LOGIN = "__Host-kodeks-login"
 COOKIE = {"secure": True, "httponly": True, "samesite": "lax", "path": "/"}
-PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+PRIVATE = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; "
+        "style-src 'self' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "frame-ancestors 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none'"
+    ),
+}
 SESSION_SECONDS = 8 * 3600
 LOCAL_ORIGIN = "http://localhost:3000"
+logger = logging.getLogger(__name__)
+_GENERIC_ERROR = "GitHub sign-in failed or expired."
+_LOCAL_SETUP_HINT = (
+    "<p>Set <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> "
+    "from your existing Kodeks GitHub App and add the callback URL "
+    f"<code>{LOCAL_ORIGIN}/auth/callback</code> to the app.</p>"
+)
+_CALLBACK_ERRORS = {
+    "oauth_cancelled": "GitHub sign-in was cancelled.",
+    "oauth_callback_error": _GENERIC_ERROR,
+    "missing_login_cookie": "GitHub sign-in cookie is missing. Enable cookies and try signing in again.",
+    "missing_callback_params": "GitHub sign-in callback is missing required parameters.",
+    "invalid_pending_state": "GitHub sign-in session is invalid or expired. Please try signing in again.",
+    "incorrect_client_credentials": _GENERIC_ERROR,
+    "bad_verification_code": "GitHub sign-in authorization is invalid or expired. Please try signing in again.",
+    "redirect_uri_mismatch": _GENERIC_ERROR,
+    "oauth_token_error": _GENERIC_ERROR,
+    "invalid_token_response": _GENERIC_ERROR,
+    "token_exchange_failed": "Could not complete sign-in with GitHub.",
+    "profile_lookup_failed": "Could not load your GitHub profile.",
+    "github_rate_limited": _GENERIC_ERROR,
+}
+_LOCAL_CALLBACK_GUIDANCE = {
+    "incorrect_client_credentials": (
+        "<p>GitHub rejected the configured OAuth credentials. "
+        "Check <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> "
+        "for the same GitHub App and restart the server.</p>"
+    ),
+    "redirect_uri_mismatch": (
+        "<p>GitHub rejected the OAuth callback URL. "
+        f"Register the exact callback URL <code>{LOCAL_ORIGIN}/auth/callback</code>.</p>"
+    ),
+}
+_TOKEN_ERROR_REASONS = (
+    "incorrect_client_credentials",
+    "bad_verification_code",
+    "redirect_uri_mismatch",
+)
 
 
 def _local_auth_enabled() -> bool:
@@ -97,16 +149,14 @@ def login(request: Request):
 
 
 @router.get("/login/github")
-def begin_login():
+def begin_login(request: Request):
+    if optional_session(request):
+        return RedirectResponse("/dashboard", status_code=303, headers=PRIVATE)
     client_id = os.getenv("GITHUB_CLIENT_ID")
     if not client_id or not os.getenv("GITHUB_CLIENT_SECRET"):
         message = "<p>GitHub sign-in is not configured.</p>"
         if _local_auth_enabled():
-            message += (
-                "<p>Set <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> "
-                "from your existing Kodeks GitHub App and add the callback URL "
-                f"<code>{LOCAL_ORIGIN}/auth/callback</code> to the app.</p>"
-            )
+            message += _LOCAL_SETUP_HINT
         return HTMLResponse(f'{message}<a href="/login">Return to sign in</a>', status_code=503, headers=PRIVATE)
     callback = _origin() + "/auth/callback"
     state = secrets.token_urlsafe(32)
@@ -124,27 +174,37 @@ def begin_login():
     return response
 
 
-def _error(status=400, retry=None):
+def _error(status=400, retry=None, reason="oauth_token_error"):
     headers = dict(PRIVATE)
-    message = "GitHub sign-in failed or expired."
+    if reason not in _CALLBACK_ERRORS:
+        reason = "oauth_token_error"
+    logger.warning("GitHub sign-in callback failed: %s", reason)
     if retry:
         headers["Retry-After"] = str(retry)
         message = f"GitHub rate limit reached. Try again in {retry} seconds."
+    elif _local_auth_enabled() and reason in _LOCAL_CALLBACK_GUIDANCE:
+        message = _LOCAL_CALLBACK_GUIDANCE[reason]
+    else:
+        message = _CALLBACK_ERRORS[reason]
     return HTMLResponse(f'{message} <a href="/login">Return to sign in</a>', status_code=status, headers=headers)
 
 
 @router.get("/auth/callback")
-def callback(request: Request, code: str = "", state: str = ""):
+def callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if error:
+        return _error(reason="oauth_cancelled" if error == "access_denied" else "oauth_callback_error")
     browser = request.cookies.get(LOGIN)
-    if not (browser and state and code):
-        return _error()
+    if not browser:
+        return _error(reason="missing_login_cookie")
+    if not code or not state:
+        return _error(reason="missing_callback_params")
     db = get_dashboard_db()
     now = datetime.now(timezone.utc)
     pending = db.dashboard_states.find_one_and_delete({
         "_id": _digest(browser + ":" + state), "expires_at": {"$gt": now}
     })
     if not pending:
-        return _error()
+        return _error(reason="invalid_pending_state")
     try:
         exchange = httpx.post("https://github.com/login/oauth/access_token", timeout=10,
                               headers={"Accept": "application/json"}, data={
@@ -155,25 +215,44 @@ def callback(request: Request, code: str = "", state: str = ""):
                               })
         retry = github_rate_limit(exchange)
         if retry:
-            return _error(429, retry)
+            return _error(429, retry, reason="github_rate_limited")
         exchange.raise_for_status()
         data = exchange.json()
-        if not isinstance(data, dict) or not data.get("access_token"):
-            return _error()
-        token = data["access_token"]
-        lifetime = min(SESSION_SECONDS, int(data.get("expires_in", SESSION_SECONDS)))
-        if lifetime <= 0 or not isinstance(token, str):
-            return _error()
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        return _error(502, reason="token_exchange_failed")
+
+    if not isinstance(data, dict):
+        return _error(reason="invalid_token_response")
+    provider_error = data.get("error")
+    if provider_error:
+        reason = provider_error if provider_error in _TOKEN_ERROR_REASONS else "oauth_token_error"
+        return _error(reason=reason)
+    token = data.get("access_token")
+    raw_expires = data.get("expires_in", SESSION_SECONDS)
+    if not isinstance(token, str) or not token.strip() or isinstance(raw_expires, (bool, float)):
+        return _error(reason="invalid_token_response")
+    try:
+        lifetime = min(SESSION_SECONDS, int(raw_expires))
+    except (TypeError, ValueError, OverflowError):
+        return _error(reason="invalid_token_response")
+    if lifetime <= 0:
+        return _error(reason="invalid_token_response")
+
+    try:
         user = httpx.get(f"{GITHUB_API_BASE}/user", headers=_headers(token), timeout=10)
         retry = github_rate_limit(user)
         if retry:
-            return _error(429, retry)
+            return _error(429, retry, reason="github_rate_limited")
         user.raise_for_status()
         account = user.json()
-        if not isinstance(account, dict) or not account.get("id") or not account.get("login"):
-            return _error(502)
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
-        return _error(502)
+    except (httpx.HTTPError, ValueError, TypeError):
+        return _error(502, reason="profile_lookup_failed")
+    if not (
+        isinstance(account, dict)
+        and type(account.get("id")) is int and account["id"] > 0
+        and isinstance(account.get("login"), str) and account["login"].strip()
+    ):
+        return _error(502, reason="profile_lookup_failed")
 
     invalidate_session(request)
     key = secrets.token_urlsafe(32)
