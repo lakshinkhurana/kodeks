@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import mongomock
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 
 from core import dashboard_auth as auth
@@ -70,7 +71,25 @@ class DashboardAuthTests(unittest.IsolatedAsyncioTestCase):
         session = self.db.dashboard_sessions.find_one()
         self.assertEqual(session["login"], "test-user")
         key = self.client.cookies[auth.SESSION]
+        session_cookie = next(
+            (v for v in response.headers.get_list("set-cookie") if v.startswith(auth.SESSION + "=")),
+            "",
+        )
+        self.assertEqual(len(key), 43)
+        self.assertNotIn('"', key)
+        self.assertTrue(session_cookie.startswith(f"{auth.SESSION}={key};"))
+        self.assertNotIn('"', session_cookie)
         self.assertEqual(session["_id"], hashlib.sha256(key.encode()).hexdigest())
+        self.assertNotIn("access_token", session)
+        self.assertIsInstance(session["encrypted_token"], bytes)
+        self.assertNotIn("private-token", repr(session))
+        self.assertNotIn(key, repr(session))
+        self.assertNotIn(b"private-token", bytes(session["encrypted_token"]))
+        self.assertNotIn(key.encode("ascii"), bytes(session["encrypted_token"]))
+        self.assertEqual(
+            Fernet((key + "=").encode("ascii")).decrypt(bytes(session["encrypted_token"])).decode("utf-8"),
+            "private-token",
+        )
         self.assertEqual((await self.client.get("/login")).headers["location"], "/dashboard")
         response = await self.client.get("/login/github")
         self.assertEqual(response.status_code, 303)

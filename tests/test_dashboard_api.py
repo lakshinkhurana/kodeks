@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx
 import mongomock
 from bson import ObjectId
+from cryptography.fernet import Fernet
 
 from core.dashboard_auth import LOCAL_ORIGIN, SESSION
 from main import app
@@ -30,12 +31,15 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         client = httpx.Client
         mocks.enter_context(patch("core.dashboard_api.httpx.Client",
                                   side_effect=lambda **kw: client(transport=httpx.MockTransport(self.github), **kw)))
+        raw_key = Fernet.generate_key()
+        session_key = raw_key.decode("ascii").rstrip("=")
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=ORIGIN,
-                                        cookies={SESSION: "test-session"})
+                                        cookies={SESSION: session_key})
         self.addAsyncCleanup(self.client.aclose)
         now = datetime.now(timezone.utc)
         self.db.dashboard_sessions.insert_one({
-            "_id": hashlib.sha256(b"test-session").hexdigest(), "access_token": "test-user-token",
+            "_id": hashlib.sha256(session_key.encode("ascii")).hexdigest(),
+            "encrypted_token": Fernet(raw_key).encrypt(b"test-user-token"),
             "login": "user", "user_id": 9, "expires_at": now + timedelta(hours=1),
         })
         self.db.repos.insert_one({"_id": 3, "full_name": "Org/Project", "last_review_at": now})
@@ -74,6 +78,12 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(200, json={key: items[page-1:page], "total_count": len(items)},
                               headers={"Link": link} if page < len(items) else {})
 
+    def assert_no_token_exposure(self, response):
+        for name, value in response.headers.items():
+            self.assertNotIn("test-user-token", name)
+            self.assertNotIn("test-user-token", value)
+        self.assertNotIn("test-user-token", response.text)
+
     async def update(self, suggestion_id, status="applied", origin=ORIGIN):
         return await self.client.patch(f"/api/suggestions/{suggestion_id}", json={"status": status},
                                        headers={"Origin": origin})
@@ -89,7 +99,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(repos["Org/Project"]["last_review_at"])
         self.assertEqual(repos["Org/Docs"]["open_count"], 0)
         self.assertIsNone(repos["Org/Docs"]["last_review_at"])
-        self.assertNotIn("test-user-token", response.text)
+        self.assert_no_token_exposure(response)
 
     async def test_session_returns_only_login_without_github_lookup(self):
         self.error = httpx.Response(503)
@@ -97,6 +107,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"login": "user"})
         self.assertIn("no-store", response.headers["cache-control"])
+        self.assert_no_token_exposure(response)
 
     async def test_removed_installation_discards_partial_pages_and_preserves_other_repos(self):
         self.page_errors["/user/installations/20/repositories", 2] = httpx.Response(404)
@@ -116,8 +127,11 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/repos")
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.headers["Retry-After"], "18")
+        self.assert_no_token_exposure(response)
         self.page_errors[key] = httpx.Response(401)
-        self.assertEqual((await self.client.get("/api/repos")).status_code, 401)
+        unauth = await self.client.get("/api/repos")
+        self.assertEqual(unauth.status_code, 401)
+        self.assert_no_token_exposure(unauth)
         self.assertIsNone(self.db.dashboard_sessions.find_one())
 
     async def test_suggestions_filter_and_paginate_case_insensitively_matched_repo(self):
@@ -126,6 +140,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             params = {"page": page, "per_page": 1, "status": "open", "severity": "high"}
             response = await self.client.get(SUGGESTIONS, params=params)
             self.assertEqual(response.status_code, 200)
+            self.assert_no_token_exposure(response)
             data = response.json()
             self.assertEqual((data["page"], data["per_page"], data["total"]), (page, 1, 2))
             self.assertEqual(len(data["items"]), 1)
@@ -197,6 +212,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             response = await self.update(key, status)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"id": key, "status": status})
+            self.assert_no_token_exposure(response)
             self.assertEqual(self.db.suggestions.find_one({"_id": ObjectId(key)})["status"], status)
 
     async def test_anonymous_requests_require_sign_in(self):
@@ -217,6 +233,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status_code, 200)
             self.assertEqual(result.json()["commit_sha"], "abc")
             self.assertIn("no-store", result.headers["cache-control"])
+            self.assert_no_token_exposure(result)
 
     async def test_dashboard_pages_are_private(self):
         paths = ["/dashboard", "/dashboard/org/project"]
@@ -224,7 +241,7 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
             page = await self.client.get(path)
             self.assertEqual(page.status_code, 200)
             self.assertIn("no-store", page.headers["cache-control"])
-            self.assertNotIn("test-user-token", page.text)
+            self.assert_no_token_exposure(page)
         self.client.cookies.clear()
         for path in paths:
             redirect = await self.client.get(path)
@@ -256,7 +273,43 @@ class DashboardAPITests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(SUGGESTIONS)
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.headers["Retry-After"], "24")
+        self.assert_no_token_exposure(response)
         self.assertIsNotNone(self.db.dashboard_sessions.find_one())
         self.error = httpx.Response(401)
-        self.assertEqual((await self.client.get("/api/repos")).status_code, 401)
+        unauth = await self.client.get("/api/repos")
+        self.assertEqual(unauth.status_code, 401)
+        self.assert_no_token_exposure(unauth)
         self.assertIsNone(self.db.dashboard_sessions.find_one())
+
+    async def test_legacy_or_invalid_session_payloads_yield_signed_out(self):
+        now = datetime.now(timezone.utc)
+        valid_key = Fernet.generate_key().decode("ascii").rstrip("=")
+        other_key = Fernet.generate_key()
+        cases = (
+            ("legacy-session", {"access_token": "test-user-token"}),
+            (valid_key, {"access_token": "test-user-token"}),
+            (valid_key, {"access_token": "test-user-token", "encrypted_token": b"invalid"}),
+            (valid_key, {"encrypted_token": Fernet(other_key).encrypt(b"test-user-token")}),
+            (valid_key, {"encrypted_token": "not-bytes"}),
+            (valid_key, {"encrypted_token": None}),
+            (valid_key, {}),
+        )
+        with patch.object(self, "github", wraps=self.github) as github_calls:
+            for index, (cookie, payload) in enumerate(cases):
+                doc = {
+                    "_id": hashlib.sha256(cookie.encode("ascii")).hexdigest(),
+                    "login": "user", "user_id": 9, "expires_at": now + timedelta(hours=1),
+                    **payload,
+                }
+                for path, status in (("/api/repos", 401), ("/api/session", 401), ("/dashboard", 303)):
+                    with self.subTest(index=index, path=path):
+                        self.db.dashboard_sessions.delete_many({})
+                        self.db.dashboard_sessions.insert_one(dict(doc))
+                        self.client.cookies.clear()
+                        self.client.cookies.set(SESSION, cookie)
+                        response = await self.client.get(path)
+                        self.assertEqual(response.status_code, status)
+                        if status == 303:
+                            self.assertEqual(response.headers["location"], "/login")
+                        self.assert_no_token_exposure(response)
+            github_calls.assert_not_called()

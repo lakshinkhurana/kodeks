@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
@@ -104,11 +105,30 @@ def _digest(value: str) -> str:
 
 def optional_session(request: Request) -> dict | None:
     key = request.cookies.get(SESSION)
-    if key:
-        return get_dashboard_db().dashboard_sessions.find_one({
-            "_id": _digest(key), "expires_at": {"$gt": datetime.now(timezone.utc)}
-        })
-    return None
+    if not isinstance(key, str) or len(key) != 43:
+        return None
+    try:
+        fernet = Fernet(f"{key}=".encode("ascii"))
+    except (ValueError, TypeError):
+        return None
+    session = get_dashboard_db().dashboard_sessions.find_one({
+        "_id": _digest(key), "expires_at": {"$gt": datetime.now(timezone.utc)}
+    })
+    if not isinstance(session, dict):
+        return None
+    encrypted_token = session.get("encrypted_token")
+    if not isinstance(encrypted_token, bytes):
+        return None
+    try:
+        token = fernet.decrypt(bytes(encrypted_token)).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError):
+        return None
+    if not token.strip():
+        return None
+    session = dict(session)
+    session.pop("encrypted_token", None)
+    session["access_token"] = token
+    return session
 
 
 def require_session(request: Request) -> dict:
@@ -256,9 +276,12 @@ def callback(request: Request, code: str = "", state: str = "", error: str = "")
         return _error(502, reason="profile_lookup_failed")
 
     invalidate_session(request)
-    key = secrets.token_urlsafe(32)
+    # Cookie holds the unpadded Fernet key; Mongo stores only its SHA-256 digest and encrypted_token.
+    raw_key = Fernet.generate_key()
+    key = raw_key.decode("ascii").rstrip("=")
+    encrypted_token = Fernet(raw_key).encrypt(token.encode("utf-8"))
     db.dashboard_sessions.insert_one({
-        "_id": _digest(key), "access_token": token, "user_id": account["id"], "login": account["login"],
+        "_id": _digest(key), "encrypted_token": encrypted_token, "user_id": account["id"], "login": account["login"],
         "expires_at": now + timedelta(seconds=lifetime),
     })
     response = RedirectResponse("/dashboard", status_code=303, headers=PRIVATE)
