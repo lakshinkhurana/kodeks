@@ -23,7 +23,8 @@ class DatabaseConnectionError(RuntimeError):
 def get_db(uri: str | None = None, db_name: str | None = None) -> Database:
     """Get or initialize the MongoDB database instance.
     
-    Reuses connection client across calls. If uri is not provided, reads MONGODB_URI.
+    Reuses the connection client across calls. If uri is not provided, reads MONGODB_URI
+    or uses the durable queue URI and its default database.
     If no URI is set, initializes an in-memory NoSQL engine (mongomock) for local/test execution,
     guaranteeing zero repository-local JSON persistence.
     """
@@ -33,23 +34,24 @@ def get_db(uri: str | None = None, db_name: str | None = None) -> Database:
 
     target_uri = uri or os.getenv("MONGODB_URI")
     target_db_name = db_name or os.getenv("MONGODB_DATABASE") or "kodeks"
+    if not target_uri and (queue_uri := os.getenv("KODEKS_QUEUE_MONGODB_URI")):
+        target_uri = queue_uri
+        target_db_name = db_name
 
     if target_uri and not target_uri.startswith("mongomock://"):
         client = None
         try:
-            # Mask credentials if present for logging
-            sanitized_uri = target_uri.split("@")[-1] if "@" in target_uri else target_uri
-            logger.info("Connecting to MongoDB at %s (db: %s)", sanitized_uri, target_db_name)
-            
             client = pymongo.MongoClient(
                 target_uri,
                 serverSelectionTimeoutMS=int(os.getenv("MONGODB_TIMEOUT_MS", "5000")),
                 connectTimeoutMS=int(os.getenv("MONGODB_TIMEOUT_MS", "5000")),
             )
+            database = client[target_db_name] if target_db_name else client.get_default_database(default="kodeks")
+            logger.info("Connecting to MongoDB (db: %s)", database.name)
             # Verify connectivity immediately
             client.admin.command("ping")
             _CLIENT = client
-            _DB = client[target_db_name]
+            _DB = database
         except Exception as exc:
             if client is not None:
                 try:
