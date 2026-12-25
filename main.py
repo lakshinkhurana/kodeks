@@ -137,6 +137,8 @@ async def review_healthz(request: Request):
     return JSONResponse(body, status_code=503 if reason else 200, headers={"Cache-Control": "no-store"})
 
 
+_GITHUB_MAX_BODY_BYTES = 25 * 1024 * 1024
+_WEBHOOK_SIGNATURE_RE = re.compile(r"sha256=[0-9a-f]{64}")
 _RELAY_MAX_BODY_BYTES = 32 * 1024
 _RELAY_WINDOW_SECONDS = 300
 _RELAY_MAX_INT = (1 << 53) - 1
@@ -392,9 +394,19 @@ async def _dispatch_pull_request(
 
 @app.post("/webhook", status_code=202)
 async def webhook(request: Request):
-    body = await request.body()
+    signature_header = request.headers.get("X-Hub-Signature-256")
+    if not signature_header or not _WEBHOOK_SIGNATURE_RE.fullmatch(signature_header):
+        logger.warning("Webhook signature verification failed")
+        return JSONResponse({"status": "forbidden"}, status_code=403)
+
+    body, size_error = await _read_bounded_body(request, _GITHUB_MAX_BODY_BYTES)
+    if size_error is not None:
+        reason = "payload too large" if size_error.status_code == 413 else "invalid request"
+        logger.warning("Webhook rejected: %s", reason)
+        return size_error
+
     secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
-    if not _verify_webhook_signature(body, request.headers.get("X-Hub-Signature-256"), secret):
+    if not _verify_webhook_signature(body, signature_header, secret):
         logger.warning("Webhook signature verification failed")
         return JSONResponse({"status": "forbidden"}, status_code=403)
 

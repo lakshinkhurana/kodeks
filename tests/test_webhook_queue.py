@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 
-from main import _verify_webhook_signature, app
+from main import _GITHUB_MAX_BODY_BYTES, _verify_webhook_signature, app
 from reviewer import ReviewResult, sendRequest
 
 
@@ -41,6 +41,55 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
                         response = await client.post("/webhook", json=payload, headers=headers)
                         self.assertEqual(response.status_code, 403)
                     submit.assert_not_called()
+
+    async def test_malformed_webhook_signature_rejected_before_reading_body(self):
+        with patch.dict("os.environ", {"GITHUB_WEBHOOK_SECRET": "secret"}, clear=True), \
+             patch("main._read_bounded_body") as read_body:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                for signature in (
+                    None,
+                    b"",
+                    b"sha256=bad",
+                    b"sha256=" + b"A" * 64,
+                    b"sha256=" + b"0" * 63,
+                    b"sha256=" + b"0" * 65,
+                    b"sha256=" + b"g" * 64,
+                    b"sha1=" + b"0" * 40,
+                    b"sha256=\xff",
+                ):
+                    headers = {b"X-GitHub-Event": b"pull_request"}
+                    if signature is not None:
+                        headers[b"X-Hub-Signature-256"] = signature
+                    response = await client.post("/webhook", content=b"{}", headers=headers)
+                    self.assertEqual(response.status_code, 403)
+                    self.assertEqual(response.json(), {"status": "forbidden"})
+            read_body.assert_not_called()
+
+    async def test_webhook_size_limit_rejects_declared_and_streamed_bodies(self):
+        self.assertEqual(_GITHUB_MAX_BODY_BYTES, 25 * 1024 * 1024)
+        headers = {
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": "sha256=" + "0" * 64,
+        }
+
+        async def oversized_stream():
+            yield b"a" * 40
+            yield b"b" * 40
+
+        with patch.dict("os.environ", {"GITHUB_WEBHOOK_SECRET": "secret"}, clear=True), \
+             patch("main._GITHUB_MAX_BODY_BYTES", 64):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                declared = await client.post("/webhook", content=b"{}", headers={**headers, "Content-Length": "65"})
+                self.assertEqual(declared.status_code, 413)
+                self.assertEqual(declared.json(), {"status": "payload_too_large"})
+
+                streamed = await client.post("/webhook", content=oversized_stream(), headers=headers)
+                self.assertEqual(streamed.status_code, 413)
+                self.assertEqual(streamed.json(), {"status": "payload_too_large"})
+
+                invalid_cl = await client.post("/webhook", content=b"{}", headers={**headers, "Content-Length": "abc"})
+                self.assertEqual(invalid_cl.status_code, 400)
+                self.assertEqual(invalid_cl.json(), {"status": "invalid_request"})
 
     async def test_capacity_dedup_failure_and_health(self):
         started = threading.Event()
