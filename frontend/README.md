@@ -20,7 +20,7 @@ GitHub Pages is built from `main` by the `Deploy Pages` workflow. Run it after C
 
 - `app/layout.tsx`: Root layout, fonts, viewport, metadata, and dark theme defaults.
 - `app/page.tsx`: Server Component entry point composing the landing page sections.
-- `app/globals.css`: Global design tokens, hardware-accelerated layers, reticle styling, and scrollbars.
+- `app/globals.css`: Focus, anchor offset, reduced-motion, and reticle styles.
 - `components/`: Server and Client Components (AST canvas, WebGL shader, reticle, review scenarios, specification modal).
 - `lib/`: Reusable utilities and configuration constants.
 - `hooks/`: Wheel scrolling behavior.
