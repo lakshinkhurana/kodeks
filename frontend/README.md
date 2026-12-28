@@ -1,6 +1,6 @@
 # KODEKS Frontend
 
-Next.js App Router frontend for KODEKS (Reconstructive Code Review Engine). It uses Tailwind CSS for styling, custom WebGL procedural shader visual environments, technical reticle tracking, and proxies `/api/*` requests to the local backend on port 8000 via Next.js rewrites.
+Next.js App Router landing page for KODEKS (Reconstructive Code Review Engine). It uses Tailwind CSS, a pointer-reactive WebGL background, and interactive examples of a call graph and a pull request review. Unless `KODEKS_STATIC_EXPORT=1` is set, Next.js rewrites proxy API, dashboard, and auth paths (`/api/*`, `/dashboard/*`, `/dashboard-assets/*`, `/login`, `/login/github`, `/logout`, and `/auth/callback`) to the backend at `http://127.0.0.1:18756` by default, with `KODEKS_BACKEND_URL` optional to override the target origin.
 
 ## Commands
 
@@ -18,9 +18,9 @@ GitHub Pages is built from `main` by the `Deploy Pages` workflow. Run it after C
 
 ## Architecture
 
-- `app/layout.tsx`: Root layout with font imports, viewport, metadata, and dark theme defaults.
-- `app/page.tsx`: Server Component entry point rendering the landing interface and composing modular sections.
+- `app/layout.tsx`: Root layout, fonts, viewport, metadata, and dark theme defaults.
+- `app/page.tsx`: Server Component entry point composing the landing page sections.
 - `app/globals.css`: Global design tokens, hardware-accelerated layers, reticle styling, and scrollbars.
-- `components/`: Modular Server and Client Components (AST canvas, WebGL shader, reticle, review scenarios, and specification modal).
+- `components/`: Server and Client Components (AST canvas, WebGL shader, reticle, review scenarios, specification modal).
 - `lib/`: Reusable utilities and configuration constants.
 - `hooks/`: Wheel scrolling behavior.
