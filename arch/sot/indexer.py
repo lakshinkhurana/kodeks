@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
+import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
 import tempfile
+import threading
 from typing import Any, Callable
 
 from arch.graph import (
@@ -101,6 +104,7 @@ def index_repository(
     # Populate static aliases and build call graph edges
     registry = build_registry(raw_functions, modules=modules)
     aliases_by_id = resolve_aliases(raw_functions, registry)
+    symbol_facts = [fact for fact in symbol_facts if fact.id in registry["by_id"]]
     for fact in symbol_facts:
         fact.aliases = aliases_by_id.get(fact.id, [])
 
@@ -110,6 +114,8 @@ def index_repository(
     callers_by_callee: dict[str, set[str]] = defaultdict(set)
 
     for e in raw_edges:
+        if e["from"] not in registry["by_id"] or e["to"] not in registry["by_id"]:
+            continue
         edge_id = f"{repository}:edge:{e['from']}->{e['to']}:{e['line']}:{e['column']}"
         callers_by_callee[e["to"]].add(e["from"])
         call_site = {
@@ -204,6 +210,9 @@ MAX_ARCHIVE_MEMBERS = 10_000
 MAX_PYTHON_BYTES = 4 * 1024 * 1024
 
 
+_HEX_40_RE = re.compile(r"[0-9a-fA-F]{40}")
+
+
 class _BoundedReader:
     """Stream wrapper enforcing an upper bound on expanded archive bytes read."""
 
@@ -211,24 +220,46 @@ class _BoundedReader:
         self.source = source
         self.remaining = max_bytes
 
-    def read(self, size: int = -1) -> bytes:
+    def _read_bounded(self, reader: Callable[[int], bytes], size: int = -1) -> bytes:
         if size == 0:
             return b""
         limit = max(0, self.remaining) + 1
         to_read = limit if size is None or size < 0 else min(size, limit)
-        data = self.source.read(to_read)
+        data = reader(to_read)
         if len(data) > self.remaining:
             raise ValueError("Archive exceeds expanded limit")
         self.remaining -= len(data)
         return data
 
+    def read(self, size: int = -1) -> bytes:
+        return self._read_bounded(self.source.read, size)
 
-def _extract_tar_member(archive: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> None:
+    def readline(self, size: int = -1) -> bytes:
+        return self._read_bounded(self.source.readline, size)
+
+
+def _validate_rel_posix_path(rel_path: str, *, error_msg: str = "Invalid commit member") -> PurePosixPath:
+    if not rel_path or "\\" in rel_path or "\x00" in rel_path or rel_path.startswith("/"):
+        raise ValueError(error_msg)
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        raise ValueError(error_msg)
+    return PurePosixPath(*parts)
+
+
+def _extract_tar_member(
+    archive: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    target: Path,
+    *,
+    compute_git_sha: bool = False,
+) -> str | None:
     """Extract a regular-file tar member in 64KB chunks and reject truncated streams."""
     target.parent.mkdir(parents=True, exist_ok=True)
     source = archive.extractfile(member)
     if source is None:
         raise ValueError("Invalid archive member")
+    hasher = hashlib.sha1(f"blob {member.size}\0".encode("ascii")) if compute_git_sha else None
     with source, target.open("wb") as dest:
         remaining = member.size
         while remaining > 0:
@@ -236,16 +267,198 @@ def _extract_tar_member(archive: tarfile.TarFile, member: tarfile.TarInfo, targe
             if not chunk:
                 raise ValueError("Truncated archive member")
             dest.write(chunk)
+            if hasher is not None:
+                hasher.update(chunk)
             remaining -= len(chunk)
         if remaining != 0:
             raise ValueError("Truncated archive member")
+    return hasher.hexdigest() if hasher is not None else None
 
 
 def _sanitized_git_env() -> dict[str, str]:
     """Strip inherited GIT_* overrides so repository provenance comes solely from cwd."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
+
+
+def _list_commit_python_blobs(
+    repo_root: Path,
+    root_resolved: Path,
+    commit_sha: str,
+    git_env: dict[str, str],
+) -> list[tuple[str, int, PurePosixPath]]:
+    """List regular Python blobs from an immutable commit tree, ignoring gitattributes."""
+    py_entries: list[tuple[str, int, PurePosixPath]] = []
+    with subprocess.Popen(
+        ["git", "ls-tree", "-r", "-l", "-z", "--full-tree", commit_sha],
+        cwd=repo_root,
+        env=git_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            if process.stdout is None:
+                raise ValueError("Unable to read commit tree")
+            bounded = _BoundedReader(process.stdout, MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES)
+            buf = b""
+            count = 0
+            total = 0
+            python_bytes = 0
+            seen_paths: set[PurePosixPath] = set()
+            while True:
+                chunk = bounded.read(65536)
+                if not chunk:
+                    if buf:
+                        raise ValueError("Malformed commit tree record")
+                    break
+                buf += chunk
+                while (nul_idx := buf.find(b"\x00")) >= 0:
+                    record = buf[:nul_idx]
+                    buf = buf[nul_idx + 1 :]
+                    count += 1
+                    if count > MAX_ARCHIVE_MEMBERS:
+                        raise ValueError("Commit tree exceeds member limit")
+                    tab_idx = record.find(b"\t")
+                    if tab_idx < 0:
+                        raise ValueError("Malformed commit tree record")
+                    try:
+                        header = record[:tab_idx].decode("ascii")
+                        rel_path = record[tab_idx + 1 :].decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError("Malformed commit tree record") from exc
+                    fields = header.split()
+                    if len(fields) != 4:
+                        raise ValueError("Malformed commit tree record")
+                    mode, obj_type, blob_sha, size_str = fields
+                    if obj_type != "blob" or mode not in {"100644", "100755"}:
+                        continue
+                    if not _HEX_40_RE.fullmatch(blob_sha) or not re.fullmatch(r"-?[0-9]+", size_str):
+                        raise ValueError("Malformed commit tree record")
+                    blob_size = int(size_str)
+                    if blob_size < 0:
+                        raise ValueError("Invalid commit member")
+                    rel = _validate_rel_posix_path(rel_path)
+                    if rel in seen_paths:
+                        raise ValueError("Duplicate commit member")
+                    seen_paths.add(rel)
+                    target_resolved = (root_resolved / Path(*rel.parts)).resolve()
+                    if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
+                        raise ValueError("Invalid commit member")
+                    total += blob_size
+                    if total > MAX_EXTRACTED_BYTES:
+                        raise ValueError("Archive exceeds extraction limit")
+                    if rel.suffix != ".py":
+                        continue
+                    python_bytes += blob_size
+                    if python_bytes > MAX_PYTHON_BYTES:
+                        raise ValueError("Commit exceeds Python indexing budget")
+                    py_entries.append((blob_sha.lower(), blob_size, rel))
+            try:
+                returncode = process.wait(timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("Timed out listing the commit tree") from exc
+            if returncode != 0:
+                raise ValueError("Unable to list the commit tree")
+        except BaseException:
+            process.kill()
+            raise
+    return py_entries
+
+
+def _extract_commit_blobs(
+    repo_root: Path,
+    root: Path,
+    py_entries: list[tuple[str, int, PurePosixPath]],
+    git_env: dict[str, str],
+) -> None:
+    """Stream exact Python blob contents via git cat-file --batch into the staging directory."""
+    if not py_entries:
+        return
+    max_batch_bytes = MAX_PYTHON_BYTES + len(py_entries) * 128 + 65536
+    with subprocess.Popen(
+        ["git", "cat-file", "--batch"],
+        cwd=repo_root,
+        env=git_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process:
+        feeder: threading.Thread | None = None
+        feeder_error: BaseException | None = None
+        try:
+            if process.stdin is None or process.stdout is None:
+                raise ValueError("Unable to read commit blobs")
+            stdin = process.stdin
+
+            def _feed() -> None:
+                nonlocal feeder_error
+                try:
+                    for blob_sha, _, _ in py_entries:
+                        stdin.write(f"{blob_sha}\n".encode("ascii"))
+                    stdin.flush()
+                except BaseException as exc:
+                    feeder_error = exc
+                finally:
+                    try:
+                        stdin.close()
+                    except BaseException:
+                        pass
+
+            feeder = threading.Thread(target=_feed, daemon=True)
+            feeder.start()
+
+            bounded = _BoundedReader(process.stdout, max_batch_bytes)
+            for expected_sha, expected_size, rel in py_entries:
+                header_line = bounded.readline(256)
+                if not header_line.endswith(b"\n"):
+                    raise ValueError("Invalid commit blob header")
+                try:
+                    header_parts = header_line[:-1].decode("ascii").split(" ")
+                except UnicodeDecodeError as exc:
+                    raise ValueError("Invalid commit blob header") from exc
+                if (
+                    len(header_parts) != 3
+                    or header_parts[0].lower() != expected_sha
+                    or header_parts[1] != "blob"
+                    or header_parts[2] != str(expected_size)
+                ):
+                    raise ValueError("Commit blob header mismatch")
+
+                target = root / Path(*rel.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("wb") as dest:
+                    remaining = expected_size
+                    while remaining > 0:
+                        chunk = bounded.read(min(65536, remaining))
+                        if not chunk:
+                            raise ValueError("Truncated commit blob payload")
+                        dest.write(chunk)
+                        remaining -= len(chunk)
+                if bounded.read(1) != b"\n":
+                    raise ValueError("Truncated or malformed commit blob delimiter")
+
+            if bounded.read(1):
+                raise ValueError("Unexpected trailing data from commit blob stream")
+
+            feeder.join(timeout=30)
+            if feeder.is_alive():
+                raise ValueError("Timed out feeding commit blob requests")
+            if feeder_error is not None:
+                raise ValueError("Failed writing commit blob requests") from feeder_error
+
+            try:
+                returncode = process.wait(timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("Timed out reading commit blobs") from exc
+            if returncode != 0:
+                raise ValueError("Unable to read commit blobs")
+        except BaseException:
+            process.kill()
+            if feeder is not None:
+                feeder.join(timeout=1)
+            raise
 
 
 def index_local_repository_commit(
@@ -265,7 +478,7 @@ def index_local_repository_commit(
     repo_root = Path(repo_root_raw)
     if not repo_root.is_dir():
         raise ValueError("Repository root must be an existing directory")
-    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
+    if not isinstance(commit_sha, str) or not _HEX_40_RE.fullmatch(commit_sha):
         raise ValueError("A local commit SHA is required")
 
     git_env = _sanitized_git_env()
@@ -289,62 +502,8 @@ def index_local_repository_commit(
     with tempfile.TemporaryDirectory(prefix="sot-tree-") as temporary:
         root = Path(temporary)
         root_resolved = root.resolve()
-        with subprocess.Popen(
-            ["git", "archive", "--format=tar", commit_sha],
-            cwd=repo_root,
-            env=git_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as process:
-            try:
-                if process.stdout is None:
-                    raise ValueError("Unable to read commit archive")
-                try:
-                    with tarfile.open(
-                        fileobj=_BoundedReader(process.stdout, MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES),
-                        mode="r|",
-                    ) as archive:
-                        total = 0
-                        python_bytes = 0
-                        for count, member in enumerate(archive, 1):
-                            if count > MAX_ARCHIVE_MEMBERS:
-                                raise ValueError("Commit tree exceeds member limit")
-                            if not member.isfile():
-                                continue
-                            path = Path(member.name)
-                            if (
-                                path.is_absolute()
-                                or not path.parts
-                                or ".." in path.parts
-                                or "\\" in member.name
-                                or "\x00" in member.name
-                                or member.size < 0
-                            ):
-                                raise ValueError("Invalid commit member")
-                            total += member.size
-                            if total > MAX_EXTRACTED_BYTES:
-                                raise ValueError("Archive exceeds extraction limit")
-                            if path.suffix != ".py":
-                                continue
-                            python_bytes += member.size
-                            if python_bytes > MAX_PYTHON_BYTES:
-                                raise ValueError("Commit exceeds Python indexing budget")
-                            target = root / path
-                            target_resolved = target.resolve()
-                            if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
-                                raise ValueError("Invalid commit member")
-                            _extract_tar_member(archive, member, target)
-                except tarfile.TarError as exc:
-                    raise ValueError("Invalid or truncated commit archive") from exc
-                try:
-                    returncode = process.wait(timeout=30)
-                except subprocess.TimeoutExpired as exc:
-                    raise ValueError("Timed out archiving the commit") from exc
-                if returncode != 0:
-                    raise ValueError("Unable to archive the commit")
-            except BaseException:
-                process.kill()
-                raise
+        py_entries = _list_commit_python_blobs(repo_root, root_resolved, commit_sha, git_env)
+        _extract_commit_blobs(repo_root, root, py_entries, git_env)
         return index_repository(
             root,
             repository,
@@ -355,6 +514,82 @@ def index_local_repository_commit(
             activation_allowed=activation_allowed,
             _write_epoch=epoch,
         )
+
+
+def _stream_bounded_http_bytes(resp: Any, write_chunk: Callable[[bytes], Any], limit_error: str) -> None:
+    if resp.headers.get("content-encoding", "identity").lower() != "identity":
+        raise ValueError("Unexpected HTTP content encoding")
+    downloaded = 0
+    for chunk in resp.iter_bytes(chunk_size=65536):
+        downloaded += len(chunk)
+        if downloaded > MAX_ARCHIVE_BYTES or resp.num_bytes_downloaded > MAX_ARCHIVE_BYTES:
+            raise ValueError(limit_error)
+        write_chunk(chunk)
+
+
+def _fetch_github_json(url: str, headers: dict[str, str]) -> dict[str, Any]:
+    import httpx
+
+    with httpx.stream("GET", url, headers=headers, follow_redirects=False, timeout=30.0) as resp:
+        if 300 <= resp.status_code < 400:
+            raise ValueError(f"Unexpected HTTP redirect {resp.status_code}")
+        resp.raise_for_status()
+        chunks: list[bytes] = []
+        _stream_bounded_http_bytes(resp, chunks.append, "GitHub metadata response exceeds limit")
+    try:
+        data = json.loads(b"".join(chunks))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid GitHub metadata payload") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Invalid GitHub metadata payload")
+    return data
+
+
+def _fetch_expected_python_blobs(
+    owner: str,
+    repo: str,
+    commit_sha: str,
+    headers: dict[str, str],
+) -> dict[str, str]:
+    commit_url = f"https://api.github.com/repos/{owner}/{repo}/git/commits/{commit_sha}"
+    commit_data = _fetch_github_json(commit_url, headers)
+    if not isinstance(commit_data.get("sha"), str) or commit_data["sha"].lower() != commit_sha.lower():
+        raise ValueError("Commit metadata SHA mismatch")
+    tree_obj = commit_data.get("tree")
+    tree_sha = tree_obj.get("sha") if isinstance(tree_obj, dict) else None
+    if not isinstance(tree_sha, str) or not _HEX_40_RE.fullmatch(tree_sha):
+        raise ValueError("Commit metadata missing valid tree SHA")
+
+    tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1"
+    tree_data = _fetch_github_json(tree_url, headers)
+    if not isinstance(tree_data.get("sha"), str) or tree_data["sha"].lower() != tree_sha.lower():
+        raise ValueError("Tree metadata SHA mismatch")
+    if tree_data.get("truncated") is not False:
+        raise ValueError("Truncated GitHub recursive tree cannot be verified")
+    entries = tree_data.get("tree")
+    if not isinstance(entries, list) or len(entries) > MAX_ARCHIVE_MEMBERS:
+        raise ValueError("Invalid or oversized GitHub tree payload")
+
+    expected: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Malformed GitHub tree entry")
+        if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
+            continue
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str):
+            raise ValueError("Malformed GitHub tree entry path")
+        rel = _validate_rel_posix_path(raw_path, error_msg="Unsafe path in GitHub tree")
+        if rel.suffix != ".py":
+            continue
+        blob_sha = entry.get("sha")
+        if not isinstance(blob_sha, str) or not _HEX_40_RE.fullmatch(blob_sha):
+            raise ValueError("Invalid blob SHA in GitHub tree")
+        rel_str = rel.as_posix()
+        if rel_str in expected:
+            raise ValueError("Duplicate Python path in GitHub tree")
+        expected[rel_str] = blob_sha.lower()
+    return expected
 
 
 def index_remote_repository_tarball(
@@ -374,30 +609,28 @@ def index_remote_repository_tarball(
 
     repository = f"{owner}/{repo}"
     target_store = store if store is not None else get_default_store(repository)
-    write_epoch = target_store.begin_activation(repository) if activate else None
-    url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "Accept-Encoding": "identity",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    expected_python_blobs: dict[str, str] | None = None
+    if isinstance(commit_sha, str) and _HEX_40_RE.fullmatch(commit_sha):
+        expected_python_blobs = _fetch_expected_python_blobs(owner, repo, commit_sha, headers)
+
+    write_epoch = target_store.begin_activation(repository) if activate else None
+    url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
     with tempfile.TemporaryDirectory(prefix=f"sot_{owner}_{repo}_") as tmpdir:
         tmp_path = Path(tmpdir)
         with tempfile.TemporaryFile() as archive:
             with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=60.0) as resp:
                 resp.raise_for_status()
-                if resp.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ValueError("Unexpected HTTP content encoding")
-                downloaded = 0
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    downloaded += len(chunk)
-                    if downloaded > MAX_ARCHIVE_BYTES or resp.num_bytes_downloaded > MAX_ARCHIVE_BYTES:
-                        raise ValueError("Archive exceeds download limit")
-                    archive.write(chunk)
+                _stream_bounded_http_bytes(resp, archive.write, "Archive exceeds download limit")
             archive.seek(0)
 
             root = None
+            actual_python_blobs: dict[str, str] = {}
             with gzip.GzipFile(fileobj=archive) as expanded, tarfile.open(
                 fileobj=_BoundedReader(expanded, MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES),
                 mode="r|",
@@ -407,7 +640,7 @@ def index_remote_repository_tarball(
                 for count, member in enumerate(tar, 1):
                     path = Path(member.name)
                     if (count > MAX_ARCHIVE_MEMBERS or path.is_absolute() or not path.parts
-                            or ".." in path.parts or "\\" in member.name
+                            or ".." in path.parts or "\\" in member.name or "\x00" in member.name
                             or member.size < 0 or not (member.isfile() or member.isdir())):
                         raise ValueError("Unsafe archive member")
                     root = root or path.parts[0]
@@ -416,7 +649,8 @@ def index_remote_repository_tarball(
                     total += member.size
                     if total > MAX_EXTRACTED_BYTES:
                         raise ValueError("Archive exceeds extraction limit")
-                    if member.isfile() and path.suffix == ".py":
+                    is_python_file = member.isfile() and path.suffix == ".py"
+                    if is_python_file:
                         python_bytes += member.size
                         if python_bytes > MAX_PYTHON_BYTES:
                             raise ValueError("Repository exceeds Python indexing budget")
@@ -424,10 +658,21 @@ def index_remote_repository_tarball(
                     if member.isdir():
                         target.mkdir(parents=True, exist_ok=True)
                     else:
-                        _extract_tar_member(tar, member, target)
+                        verify_py = expected_python_blobs is not None and is_python_file
+                        digest = _extract_tar_member(tar, member, target, compute_git_sha=verify_py)
+                        if verify_py:
+                            rel_posix = _validate_rel_posix_path(
+                                PurePosixPath(*path.parts[1:]).as_posix(),
+                                error_msg="Unsafe archive member",
+                            ).as_posix()
+                            if rel_posix in actual_python_blobs:
+                                raise ValueError("Duplicate archive member")
+                            actual_python_blobs[rel_posix] = digest
 
         if not root:
             raise ValueError("Archive is empty")
+        if expected_python_blobs is not None and actual_python_blobs != expected_python_blobs:
+            raise ValueError("Remote archive Python files do not match verified commit tree")
         return index_repository(
             tmp_path / root, repository, commit_sha=commit_sha, store=target_store, repo_id=repo_id,
             activate=activate, activation_allowed=activation_allowed, _write_epoch=write_epoch,
@@ -436,7 +681,6 @@ def index_remote_repository_tarball(
 
 if __name__ == "__main__":
     import argparse
-    import json
 
     parser = argparse.ArgumentParser(description="Deterministic AST repository indexer for the Source of Truth")
     parser.add_argument("root_dir", help="Path to repository root directory")

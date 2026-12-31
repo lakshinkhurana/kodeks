@@ -813,7 +813,7 @@ class StaticResolutionTests(TestCase):
             symbols = {s.id: s for s in store.get_symbols("owner/repo")}
             self.assertEqual(symbols["pkg.billing.quote"].aliases, ["app.tariff", "pkg.tariff"])
             self.assertEqual(symbols["pkg.billing.alt"].aliases, [])
-            self.assertEqual(symbols["pkg.billing.dup"].aliases, [])
+            self.assertNotIn("pkg.billing.dup", symbols)
             self.assertEqual(
                 symbols["framework.Base.inherited"].aliases,
                 ["framework.Sub.inherited", "pkg.PublicSub.inherited"],
