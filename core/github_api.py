@@ -254,11 +254,13 @@ def create_pr_review(
 
 
 def find_review(token: str, owner: str, repo: str, pr_number: int, head_sha: str, marker: str) -> str | None:
-    review = find_review_details(token, owner, repo, pr_number, head_sha, marker)
+    review = find_review_details(token, owner, repo, pr_number, head_sha, marker, completed_only=True)
     return review["html_url"] if review else None
 
 
-def find_review_details(token: str, owner: str, repo: str, pr_number: int, head_sha: str, marker: str) -> dict | None:
+def find_review_details(
+    token: str, owner: str, repo: str, pr_number: int, head_sha: str, marker: str, *, completed_only: bool = False,
+) -> dict | None:
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
     for page in range(1, 11):
         response = httpx.get(url, params={"per_page": 100, "page": page}, headers=_headers(token), timeout=30)
@@ -267,8 +269,14 @@ def find_review_details(token: str, owner: str, repo: str, pr_number: int, head_
         if not isinstance(reviews, list):
             raise ValueError("Invalid GitHub review list")
         for review in reviews:
+            body = review.get("body") or ""
+            if completed_only and (
+                not body.startswith("### Kodeks Automated Review\n\n")
+                or body.startswith("### Kodeks Automated Review\n\nWe are currently experiencing heavy traffic")
+            ):
+                continue
             if (review.get("commit_id") == head_sha and (review.get("user") or {}).get("type") == "Bot"
-                    and marker in (review.get("body") or "") and review.get("html_url")):
+                    and marker in body and review.get("html_url")):
                 return review
         if "next" not in response.links:
             return None

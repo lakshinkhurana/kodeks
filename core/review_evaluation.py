@@ -41,7 +41,7 @@ class ReviewEvaluation:
     @classmethod
     def configured(cls, durable):
         raw = os.getenv("KODEKS_EVAL_CONFIG")
-        if raw is None:
+        if raw is None or not raw.strip():
             return None
         if durable is None:
             raise RuntimeError("The paired evaluation requires the durable review database")
@@ -157,6 +157,13 @@ def baseline(request: Request, case_id: str, pr_number: int):
     spec = evaluation.spec
     owner, repo = spec.repository.split("/")
     head_sha = spec.cases[case_id].head_sha
+    key = evaluation.key(case_id, "diff_only", pr_number)
+    try:
+        cached = evaluation.checkpoint.load(key)
+    except CheckpointUnavailable:
+        return _reply({"status": "checkpoint_unavailable"}, 503)
+    if cached is not None:
+        return _result_reply(cached)
     try:
         token = get_installation_token(evaluation.installation_id)
         pr = get_current_pr(token, owner, repo, pr_number, head_sha)
@@ -168,21 +175,23 @@ def baseline(request: Request, case_id: str, pr_number: int):
         evaluation.check_diff(case_id, diff)
     except EvaluationBudgetDenied:
         return _reply({"status": "out_of_scope"}, 409)
-    except (httpx.HTTPError, DiffLimitExceeded, ValueError):
+    except DiffLimitExceeded:
+        return _reply({"status": "diff_too_large"}, 409)
+    except (httpx.HTTPError, ValueError, RuntimeError):
         return _reply({"status": "github_unavailable"}, 503)
 
     from reviewer import MAX_MODEL_INPUT_BYTES, PROMPT, _checkpointed_generation, _request_llm_review
 
     if len((PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
         return _reply({"status": "diff_too_large"}, 409)
-    key = evaluation.key(case_id, "diff_only", pr_number)
     run = _checkpointed_generation(
         evaluation.checkpoint, key,
         lambda: _request_llm_review(diff, reserve=lambda: evaluation.ledger.reserve(case_id, "diff_only")),
         diff=diff,
     )
     if not run.success:
-        return _reply({"status": "baseline_incomplete", "reason": run.error, "provider_status": run.status_code}, 409)
+        return _reply({"status": "baseline_incomplete", "reason": run.error, "provider_status": run.status_code},
+                      503 if run.retryable else 409)
     try:
         return _result_reply(evaluation.checkpoint.load(key))
     except CheckpointUnavailable:

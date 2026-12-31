@@ -25,7 +25,7 @@ from core.github_api import (
 from core.github_auth import get_installation_token
 from core.dashboard_store import SEVERITIES, record_published_review
 from core import review_sync
-from core.eval_ledger import EvaluationBudgetDenied
+from core.eval_ledger import EvaluationBudgetDenied, EvaluationBudgetUnavailable
 from core.review_checkpoint import CheckpointUnavailable
 from core.review_evaluation import checkpoint_key
 
@@ -222,38 +222,59 @@ def _request_llm_review(diff: str, sot_context: str | None = None, *, reserve=No
     )
 
 
-def _checkpointed_generation(checkpoint, key, generate, *, diff=None):
+def _restore_checkpoint(data):
+    return ReviewResult(
+        success=True, comments=data["comments"], evidence=data["metadata"]["evidence"],
+        context_state=data["metadata"]["context_state"],
+    )
+
+
+def _checkpoint_payload(result, diff):
+    metadata = {"evidence": result.evidence, "context_state": result.context_state}
+    if result.evidence and diff is not None:
+        published = []
+        partition_review_comments(result.comments, diff, published=published)
+        placements = {id(finding): "inline" if inline else "general" for finding, inline in published}
+        metadata["placement"] = [placements.get(id(finding), "discarded") for finding in result.comments]
+    return {"comments": result.comments, "metadata": metadata}
+
+
+def _checkpointed_generation(checkpoint, key, generate=None, *, diff=None, strict=True, prepare=None):
     if checkpoint is None:
+        if prepare is not None:
+            generate = prepare()
         return generate()
     try:
         cached = checkpoint.load(key)
         if cached is not None:
-            metadata = cached["metadata"]
-            return ReviewResult(
-                success=True, comments=cached["comments"], evidence=metadata["evidence"],
-                context_state=metadata["context_state"],
-            )
+            return _restore_checkpoint(cached)
+        if prepare is not None:
+            generate = prepare()
+        if not strict:
+            result = generate()
+            if result.success:
+                return _restore_checkpoint(checkpoint.save_ready(key, _checkpoint_payload(result, diff)))
+            return result
         owner = checkpoint.acquire(key)
         if owner is None:
             return ReviewResult(success=False, error="Review inference outcome is pending", retryable=True)
         try:
             result = generate()
-        except EvaluationBudgetDenied:
+        except EvaluationBudgetDenied as exc:
             checkpoint.release(key, owner)
-            return ReviewResult(success=False, error="Evaluation request budget unavailable")
+            return ReviewResult(
+                success=False, error="Evaluation request budget unavailable",
+                retryable=isinstance(exc, EvaluationBudgetUnavailable),
+            )
         if result.success:
-            metadata = {"evidence": result.evidence, "context_state": result.context_state}
-            if result.evidence and diff is not None:
-                published = []
-                partition_review_comments(result.comments, diff, published=published)
-                placements = {id(finding): "inline" if inline else "general" for finding, inline in published}
-                metadata["placement"] = [placements.get(id(finding), "discarded") for finding in result.comments]
-            checkpoint.save(key, owner, {"comments": result.comments, "metadata": metadata})
+            checkpoint.save(key, owner, _checkpoint_payload(result, diff))
         else:
             checkpoint.release(key, owner)
         return result
     except CheckpointUnavailable:
         return ReviewResult(success=False, error="Review inference checkpoint unavailable", retryable=True)
+    except (KeyError, TypeError, ValueError):
+        return ReviewResult(success=False, error="Review inference checkpoint rejected the result")
 
 
 def _resolve_local_repo_path(repo_name: str) -> Path | None:
@@ -531,8 +552,8 @@ def sendRequest(
     if not skipped and diff and len((PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
         skipped = "Review skipped because the PR diff exceeds the model input budget."
     if skipped:
-        if publish_allowed():
-            if create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped + marker) is None:
+        if case_id is None and publish_allowed():
+            if create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped) is None:
                 return ReviewResult(success=False, error="GitHub rejected the skipped-review notice")
         return ReviewResult(success=False, error=skipped, skipped=True)
     if diff is None:
@@ -553,7 +574,7 @@ def sendRequest(
 
     from core.diff_parser import changed_files_for_context
 
-    def generate():
+    def prepare():
         sot_context = ""
         changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
         if changed_files:
@@ -569,24 +590,27 @@ def sendRequest(
             context_state = "unavailable"
         else:
             context_state = "graph" if sot_context else "no_match"
-        try:
-            if can_publish is not None and not can_publish():
-                return ReviewResult(success=False, error="Durable review lease unavailable", retryable=True)
-            if case_id is not None and not current():
-                return ReviewResult(success=False, error="Evaluation PR has changed", skipped=True)
-        except (httpx.HTTPError, PyMongoError):
-            return ReviewResult(success=False, error="Could not verify the current review before inference", retryable=True)
-        if reserve is None:
-            result = _request_llm_review(diff, sot_context=sot_context)
-        else:
-            result = _request_llm_review(diff, sot_context=sot_context, reserve=reserve)
-        result.context_state = context_state
-        return result
+        def generate():
+            try:
+                if can_publish is not None and not can_publish():
+                    return ReviewResult(success=False, error="Durable review lease unavailable", retryable=True)
+                if case_id is not None and not current():
+                    return ReviewResult(success=False, error="Evaluation PR has changed", skipped=True)
+            except (httpx.HTTPError, PyMongoError, ValueError):
+                return ReviewResult(success=False, error="Could not verify the current review before inference", retryable=True)
+            if reserve is None:
+                result = _request_llm_review(diff, sot_context=sot_context)
+            else:
+                result = _request_llm_review(diff, sot_context=sot_context, reserve=reserve)
+            result.context_state = context_state
+            return result
 
-    result = _checkpointed_generation(checkpoint, key, generate, diff=diff)
+        return generate
+
+    result = _checkpointed_generation(checkpoint, key, diff=diff, strict=case_id is not None, prepare=prepare)
     if retry_transient and result.retryable:
         return result
-    if result.skipped:
+    if result.skipped or (case_id is not None and not result.success):
         return result
     if not publish_allowed():
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
@@ -598,7 +622,7 @@ def sendRequest(
             )
             review = create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=TIMEOUT_REVIEW_BODY + marker,
+                body=TIMEOUT_REVIEW_BODY,
                 event="COMMENT",
             )
             if review is None and not retry_transient and publish_allowed():
@@ -608,7 +632,7 @@ def sendRequest(
         else:
             create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}" + marker,
+                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}",
                 event="COMMENT",
             )
         return result
@@ -709,9 +733,12 @@ def process_pull_request_review(
         logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)
         return ReviewResult(success=False, error="GitHub review preparation failed",
                             retryable=is_transient_api_error(exc))
+    except ValueError:
+        return ReviewResult(success=False, error="Invalid data received while preparing the review", retryable=True)
     except Exception as exc:
-        logger.exception("Unhandled error processing review for %s/%s PR #%s: %s", owner, repo, pr_number, exc)
-        return ReviewResult(success=False, error=f"Unexpected error: {exc}")
+        logger.error("Unhandled error processing review for %s/%s PR #%s (%s)",
+                     owner, repo, pr_number, type(exc).__name__)
+        return ReviewResult(success=False, error="Unexpected review processing error")
 
     if result.success:
         logger.info(

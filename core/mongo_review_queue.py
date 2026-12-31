@@ -15,11 +15,11 @@ CHECKPOINT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
 class MongoReviewQueue:
-    def __init__(self, uri, client=None):
+    def __init__(self, uri, client=None, *, collection_name="review_jobs"):
         self.client = client or MongoClient(uri, timeoutMS=4500, serverSelectionTimeoutMS=4000, retryWrites=True)
         self.client.admin.command("ping")
         self.jobs = self.client.get_default_database(default="kodeks").get_collection(
-            "review_jobs", write_concern=WriteConcern(w="majority"))
+            collection_name, write_concern=WriteConcern(w="majority"))
         checkpoints = self.jobs.database["review_inference_checkpoints"]
         checkpoints.create_index("created_at", expireAfterSeconds=CHECKPOINT_RETENTION_SECONDS)
         self.checkpoint = ReviewCheckpoint(checkpoints)

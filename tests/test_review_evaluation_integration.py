@@ -16,6 +16,7 @@ from pymongo.errors import AutoReconnect
 
 from core import review_evaluation, review_sync
 from core.eval_ledger import EvaluationBudgetDenied, EvaluationLedger, EvaluationSpec
+from core.github_api import find_review
 from core.review_checkpoint import CheckpointUnavailable, ReviewCheckpoint
 from reviewer import PROMPT, _checkpointed_generation, _request_llm_review, process_pull_request_review
 
@@ -138,9 +139,15 @@ class EvaluationIntegrationTests(TestCase):
 
     def test_ledger_unavailable_blocks_both_provider_dispatch_and_budget_repair(self):
         self.db.review_evaluations.delete_one({"_id": EVAL_ID})
-        self.assertFalse(self.review().success)
+        refused = self.review()
+        self.assertFalse(refused.success)
+        self.assertTrue(refused.retryable)
         self.provider.assert_not_called()
+        self.post.assert_not_called()
         self.assertEqual(self.db.review_evaluations.count_documents({}), 0)
+        self.ledger.prepare()
+        self.assertTrue(self.review().success)
+        self.provider.assert_called_once()
 
     def test_unknown_checkpoint_save_outcome_keeps_restarted_worker_from_generating(self):
         with patch.object(self.checkpoint, "save", side_effect=CheckpointUnavailable):
@@ -161,6 +168,38 @@ class EvaluationIntegrationTests(TestCase):
         self.assertTrue(result.success)
         self.provider.assert_called_once()
         self.assertEqual(self.ledger.read()["total"], 0)
+        self.assertEqual(self.db.review_inference_checkpoints.count_documents({"state": "running"}), 0)
+
+    def test_eval_checkpoint_schema_failure_suppresses_publication_without_repeating(self):
+        with patch.object(self.checkpoint, "save", side_effect=ValueError("unsafe fixture details")):
+            failure = self.review()
+        self.assertFalse(failure.success)
+        self.assertNotIn("unsafe fixture details", failure.error)
+        self.assertTrue(self.review().retryable)
+        self.provider.assert_called_once()
+        self.post.assert_not_called()
+
+    def test_eval_pr_validation_before_provider_releases_lock_on_malformed_response(self):
+        with patch("reviewer.get_pr_base_sha", side_effect=ValueError("unexpected fixture response")):
+            self.assertTrue(self.review().retryable)
+            self.assertEqual(self.ledger.read()["total"], 0)
+            self.provider.assert_not_called()
+        self.assertTrue(self.review().success)
+        self.provider.assert_called_once()
+
+    def test_incomplete_and_timed_out_reviews_do_not_act_as_success_markers(self):
+        marker = "<!-- kodeks-review:fixture -->"
+        review = {"commit_id": self.head, "user": {"type": "Bot"}}
+        history = [
+            {**review, "html_url": "https://example.invalid/failure", "body": f"⚠️ **Kodeks Review Incomplete:** failed\n{marker}"},
+            {**review, "html_url": "https://example.invalid/timeout",
+             "body": f"### Kodeks Automated Review\n\nWe are currently experiencing heavy traffic\n{marker}"},
+            {**review, "html_url": "https://example.invalid/success",
+             "body": f"### Kodeks Automated Review\n\nNo issues identified.\n{marker}"},
+        ]
+        get = httpx.Request("GET", "https://example.invalid/reviews")
+        with patch("core.github_api.httpx.get", return_value=httpx.Response(200, request=get, json=history)):
+            self.assertEqual(find_review("fixture-token", "o", "r", 7, self.head, marker), history[-1]["html_url"])
 
     def test_dashboard_result_marker_recovery_does_not_regenerate(self):
         with patch("reviewer.review_sync.finish_review", side_effect=AutoReconnect):
