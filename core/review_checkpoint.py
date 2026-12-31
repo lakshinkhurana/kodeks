@@ -32,6 +32,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -274,12 +275,7 @@ def _sanitize_top_level_field(key: str, value: Any) -> Any:
     raise ValueError("Checkpoint payload contains disallowed top-level key")
 
 
-def _prepare_save_payload(
-    key: str,
-    owner: str,
-    data: Any,
-    now: datetime,
-) -> tuple[dict[str, Any], str]:
+def _sanitize_and_digest_payload(data: Any) -> tuple[dict[str, Any], str]:
     if not isinstance(data, dict):
         raise ValueError("Checkpoint payload must be a dict")
     for raw_key in data:
@@ -304,7 +300,16 @@ def _prepare_save_payload(
     if len(json_bytes) >= MAX_PAYLOAD_BYTES:
         raise ValueError("Checkpoint payload exceeds 256 KiB limit")
 
-    data_sha256 = hashlib.sha256(json_bytes).hexdigest()
+    return sanitized, hashlib.sha256(json_bytes).hexdigest()
+
+
+def _prepare_save_payload(
+    key: str,
+    owner: str,
+    data: Any,
+    now: datetime,
+) -> tuple[dict[str, Any], str]:
+    sanitized, data_sha256 = _sanitize_and_digest_payload(data)
     doc_candidate = {
         "_id": key,
         "state": "ready",
@@ -512,6 +517,58 @@ class ReviewCheckpoint:
         ):
             return None
         raise CheckpointUnavailable("Checkpoint conflict or stale owner")
+
+    def save_ready(self, key: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Atomically persist an already-generated ready payload without a running lock.
+
+        Intended strictly for ordinary review traffic after job lease checks and successful
+        provider generation. On duplicate ready records, returns the first-winner payload;
+        refuses running locks or corrupt existing records with CheckpointUnavailable.
+        """
+        _validate_key(key)
+        owner = uuid4().hex
+        now = datetime.now(timezone.utc)
+        sanitized, data_sha256 = _prepare_save_payload(key, owner, data, now)
+        doc = {
+            "_id": key,
+            "state": "ready",
+            "owner": owner,
+            "created_at": now,
+            "updated_at": now,
+            "data": copy.deepcopy(sanitized),
+            "data_sha256": data_sha256,
+        }
+        try:
+            result = self._write.insert_one(doc)
+        except DuplicateKeyError:
+            return self._read_ready_on_conflict(key)
+        except (PyMongoError, BSONError):
+            raise CheckpointUnavailable("Checkpoint storage unavailable") from None
+
+        if getattr(result, "acknowledged", True) is False:
+            raise CheckpointUnavailable("Checkpoint write not acknowledged")
+        return copy.deepcopy(sanitized)
+
+    def _read_ready_on_conflict(self, key: str) -> dict[str, Any]:
+        try:
+            existing = self._read.find_one({"_id": key})
+        except (PyMongoError, BSONError):
+            raise CheckpointUnavailable("Checkpoint storage unavailable") from None
+
+        if not isinstance(existing, dict) or existing.get("_id") != key:
+            raise CheckpointUnavailable("Corrupted or missing checkpoint record")
+        if existing.get("state") != "ready":
+            raise CheckpointUnavailable("Checkpoint conflict or running lock")
+        existing_sha = existing.get("data_sha256")
+        if not isinstance(existing_sha, str) or _KEY_RE.fullmatch(existing_sha) is None:
+            raise CheckpointUnavailable("Corrupted checkpoint digest")
+        try:
+            sanitized_existing, computed_sha = _sanitize_and_digest_payload(existing.get("data"))
+        except ValueError:
+            raise CheckpointUnavailable("Corrupted checkpoint payload") from None
+        if not hmac.compare_digest(computed_sha, existing_sha):
+            raise CheckpointUnavailable("Checkpoint digest mismatch")
+        return copy.deepcopy(sanitized_existing)
 
     def release(self, key: str, owner: str) -> None:
         """Clear a currently running lock owned by `owner` to allow retrying a known failure."""

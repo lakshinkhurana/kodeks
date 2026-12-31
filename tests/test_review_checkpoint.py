@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 from threading import Barrier, Lock
 from types import SimpleNamespace
 import unittest
@@ -846,6 +849,222 @@ class ReviewCheckpointFailureAndPayloadTests(unittest.TestCase):
             len(self.checkpoint.load(VALID_KEY)["comments"][0]["comment"]),
             exact_comment_len - 1,
         )
+
+
+class ReviewCheckpointSaveReadyTests(unittest.TestCase):
+    def setUp(self):
+        self.client = mongomock.MongoClient()
+        self.collection = self.client.kodeks.review_checkpoints
+        self.checkpoint = ReviewCheckpoint(self.collection)
+
+    def test_save_ready_happy_path_persists_majority_and_isolates_mutations(self):
+        write_concerns = []
+        col_cls = type(self.collection)
+        orig_insert_one = col_cls.insert_one
+
+        def spy_insert_one(coll, doc, *args, **kwargs):
+            write_concerns.append(coll.write_concern)
+            return orig_insert_one(coll, doc, *args, **kwargs)
+
+        caller_payload = _valid_payload()
+        with patch.object(col_cls, "insert_one", autospec=True, side_effect=spy_insert_one):
+            stored = self.checkpoint.save_ready(VALID_KEY, caller_payload)
+
+        self.assertEqual(write_concerns, [WriteConcern(w="majority")])
+        self.assertEqual(stored, _valid_payload())
+        self.assertIsNot(stored, caller_payload)
+
+        # Mutate caller payload and returned payload; DB and subsequent reads remain isolated.
+        caller_payload["comments"][0]["comment"] = "MUTATED_CALLER"
+        stored["comments"][0]["comment"] = "MUTATED_RETURN"
+        stored["metadata"]["nested"]["tags"].append("extra")
+
+        doc = self.collection.find_one({"_id": VALID_KEY})
+        self.assertIsNotNone(doc)
+        self.assertEqual(doc["state"], "ready")
+        self.assertIsInstance(doc["owner"], str)
+        self.assertGreaterEqual(len(doc["owner"]), 16)
+        self.assertEqual(doc["data"], _valid_payload())
+        canonical = json.dumps(
+            _valid_payload(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        self.assertEqual(doc["data_sha256"], hashlib.sha256(canonical).hexdigest())
+
+        restarted = ReviewCheckpoint(self.client.kodeks.review_checkpoints)
+        self.assertEqual(restarted.load(VALID_KEY), _valid_payload())
+        self.assertIsNone(restarted.acquire(VALID_KEY))
+
+    def test_save_ready_rejects_invalid_keys_and_payloads_without_db_writes(self):
+        col_cls = type(self.collection)
+        with patch.object(col_cls, "insert_one", autospec=True) as insert_spy, patch.object(
+            col_cls, "find_one", autospec=True
+        ) as find_spy:
+            for bad_key in ("", "A" * 64, "a" * 63, None, 123):
+                with self.subTest(bad_key=bad_key), self.assertRaises(ValueError):
+                    self.checkpoint.save_ready(bad_key, _valid_payload())  # type: ignore[arg-type]
+
+            bad_payloads = [
+                "not-a-dict",
+                {},
+                {"comments": [{"file": "", "line": 1, "comment": "ok"}]},
+                _valid_payload(prompt="secret prompt"),
+                _valid_payload(metadata={"apiKey": "secret"}),
+                _valid_payload(metadata={"$set": 1}),
+                _valid_payload(unknown_field="nope"),
+                _valid_payload(latency_ms=float("nan")),
+                _valid_payload(comments=[{"file": "big.py", "line": 1, "comment": "x" * (256 * 1024)}]),
+                # JSON bytes < 262144, but full BSON document with wrapper fields >= 262144.
+                _valid_payload(comments=[{"file": "big.py", "line": 1, "comment": "x" * (262144 - 300)}]),
+            ]
+            for bad_payload in bad_payloads:
+                with self.subTest(bad_payload=type(bad_payload).__name__), self.assertRaises(ValueError):
+                    self.checkpoint.save_ready(VALID_KEY, bad_payload)  # type: ignore[arg-type]
+
+            insert_spy.assert_not_called()
+            find_spy.assert_not_called()
+        self.assertEqual(self.collection.count_documents({}), 0)
+
+    def test_save_ready_competing_writes_return_first_winner_content(self):
+        first_payload = _valid_payload(
+            model="winner-model",
+            comments=[{"file": "unicode.py", "line": 7, "comment": "Check café UTF-8 handling."}],
+        )
+        second_payload = _valid_payload(
+            model="loser-model",
+            comments=[{"file": "other.py", "line": 99, "comment": "Loser comment should not overwrite."}],
+        )
+
+        res1 = self.checkpoint.save_ready(VALID_KEY, first_payload)
+        res2 = self.checkpoint.save_ready(VALID_KEY, second_payload)
+
+        self.assertEqual(res1, first_payload)
+        self.assertEqual(res2, first_payload)
+        res2["comments"][0]["comment"] = "MUTATED_BY_LOSER"
+        self.assertEqual(self.checkpoint.load(VALID_KEY), first_payload)
+
+        # Concurrent racing save_ready writers across threads return identical first-winner result.
+        atomic_col = _AtomicInsertCollection(self.client.kodeks.review_checkpoints_concurrent)
+        workers = 10
+        barrier = Barrier(workers)
+
+        def worker(idx: int):
+            cp = ReviewCheckpoint(atomic_col)
+            payload = _valid_payload(
+                model=f"model-{idx}",
+                comments=[{"file": "race.py", "line": idx + 1, "comment": f"Worker {idx} result"}],
+            )
+            barrier.wait(timeout=5)
+            return cp.save_ready(OTHER_KEY, payload)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(worker, range(workers)))
+
+        winner = results[0]
+        self.assertTrue(all(r == winner for r in results))
+        self.assertEqual(
+            self.client.kodeks.review_checkpoints_concurrent.count_documents({"_id": OTHER_KEY}),
+            1,
+        )
+        self.assertEqual(ReviewCheckpoint(atomic_col).load(OTHER_KEY), winner)
+
+    def test_save_ready_refuses_running_lock_and_leaves_it_intact(self):
+        owner = self.checkpoint.acquire(VALID_KEY)
+        self.assertIsNotNone(owner)
+
+        with self.assertRaises(CheckpointUnavailable):
+            self.checkpoint.save_ready(VALID_KEY, _valid_payload(model="intruder"))
+
+        doc = self.collection.find_one({"_id": VALID_KEY})
+        self.assertEqual(doc["state"], "running")
+        self.assertEqual(doc["owner"], owner)
+
+        # Owning worker can still save normally and save_ready thereafter returns owner's winner data.
+        owner_payload = _valid_payload(model="owner-saved")
+        self.checkpoint.save(VALID_KEY, owner, owner_payload)
+        self.assertEqual(self.checkpoint.save_ready(VALID_KEY, _valid_payload(model="late")), owner_payload)
+
+    def test_save_ready_refuses_corrupt_or_missing_existing_record_on_conflict(self):
+        def _canonical_sha(data: dict) -> str:
+            raw = json.dumps(
+                data,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+
+        # Missing existing doc after DuplicateKeyError.
+        class _DupThenMissing:
+            def insert_one(self, doc):
+                raise DuplicateKeyError("dup")
+            def find_one(self, query):
+                return None
+            def update_one(self, filt, update):
+                return SimpleNamespace(matched_count=0, acknowledged=True)
+            def delete_one(self, filt):
+                return SimpleNamespace(deleted_count=0, acknowledged=True)
+
+        with self.assertRaises(CheckpointUnavailable):
+            ReviewCheckpoint(_DupThenMissing()).save_ready(VALID_KEY, _valid_payload())
+
+        # Corrupted / tampered existing documents in DB.
+        bad_docs = [
+            {"_id": VALID_KEY, "state": "failed", "data": _valid_payload(), "data_sha256": _canonical_sha(_valid_payload())},
+            {"_id": VALID_KEY, "state": "ready", "data": "corrupted", "data_sha256": "0" * 64},
+            {"_id": VALID_KEY, "state": "ready", "data": _valid_payload()},  # missing data_sha256
+            {"_id": VALID_KEY, "state": "ready", "data": _valid_payload(), "data_sha256": "0" * 64},  # tampered hash
+            {
+                "_id": VALID_KEY,
+                "state": "ready",
+                "data": {"comments": [], "prompt": "leaked"},
+                "data_sha256": _canonical_sha({"comments": [], "prompt": "leaked"}),
+            },
+        ]
+        for idx, bad_doc in enumerate(bad_docs):
+            with self.subTest(idx=idx):
+                col = self.client.kodeks[f"corrupt_ready_{idx}"]
+                col.insert_one(bad_doc)
+                cp = ReviewCheckpoint(col)
+                with self.assertRaises(CheckpointUnavailable):
+                    cp.save_ready(VALID_KEY, _valid_payload())
+
+    def test_save_ready_storage_errors_and_unack_raise_checkpoint_unavailable_without_leak(self):
+        secret_uri = "mongodb+srv://admin:super-secret-password@cluster.example.com/kodeks?token=xyz"
+        col_cls = type(self.collection)
+
+        for exc in (
+            PyMongoError(f"write failed on {secret_uri}"),
+            AutoReconnect(f"dropped on {secret_uri}"),
+            WriteConcernError(f"majority failed on {secret_uri}"),
+            InvalidBSON(f"bad bson on {secret_uri}"),
+        ):
+            with self.subTest(exc=type(exc).__name__), patch("logging.Logger._log") as log_spy:
+                with patch.object(col_cls, "insert_one", side_effect=exc):
+                    with self.assertRaises(CheckpointUnavailable) as ctx:
+                        self.checkpoint.save_ready(VALID_KEY, _valid_payload())
+                    self.assertNotIn("super-secret-password", str(ctx.exception))
+                    self.assertNotIn(secret_uri, str(ctx.exception))
+                    self.assertIsNone(ctx.exception.__cause__)
+
+                with patch.object(col_cls, "insert_one", side_effect=DuplicateKeyError("dup")), patch.object(
+                    col_cls, "find_one", side_effect=exc
+                ):
+                    with self.assertRaises(CheckpointUnavailable) as ctx:
+                        self.checkpoint.save_ready(VALID_KEY, _valid_payload())
+                    self.assertNotIn("super-secret-password", str(ctx.exception))
+                    self.assertNotIn(secret_uri, str(ctx.exception))
+                    self.assertIsNone(ctx.exception.__cause__)
+
+                log_spy.assert_not_called()
+
+        with patch.object(col_cls, "insert_one", return_value=SimpleNamespace(acknowledged=False)):
+            with self.assertRaises(CheckpointUnavailable):
+                self.checkpoint.save_ready(VALID_KEY, _valid_payload())
 
 
 if __name__ == "__main__":

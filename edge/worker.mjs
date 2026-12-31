@@ -67,7 +67,9 @@ function isValidRef(value, maxLen) {
 }
 
 function parseRelayUrl(value) {
-  if (!isNonBlankString(value) || value !== value.trim()) return null;
+  if (!isNonBlankString(value) || /[\x00-\x1f\x7f-\x9f\s]/u.test(value) || /^https:\/\/[^/?#]*@/i.test(value)) {
+    return null;
+  }
   try {
     const url = new URL(value);
     if (url.protocol !== "https:" || !url.hostname || url.username || url.password) {
@@ -79,12 +81,21 @@ function parseRelayUrl(value) {
   }
 }
 
+function parseEvalRepository(value) {
+  if (value === undefined) return { valid: true, repo: null };
+  if (!isNonBlankString(value) || value !== value.trim() || !isValidFullName(value)) {
+    return { valid: false, repo: null };
+  }
+  return { valid: true, repo: value.toLowerCase() };
+}
+
 function isFetchEnvValid(env) {
   if (!isNonBlankString(env?.GITHUB_WEBHOOK_SECRET) || !isNonBlankString(env?.KODEKS_RELAY_SECRET)) {
     return false;
   }
   if (env.GITHUB_WEBHOOK_SECRET.trim() === env.KODEKS_RELAY_SECRET.trim()) return false;
   if (env?.EVENTS == null || typeof env.EVENTS.send !== "function") return false;
+  if (!parseEvalRepository(env?.KODEKS_EVAL_REPOSITORY).valid) return false;
   return parseRelayUrl(env.RELAY_URL) !== null;
 }
 
@@ -96,7 +107,7 @@ function isQueueEnvValid(env, relayUrl) {
   ) {
     return false;
   }
-  return true;
+  return parseEvalRepository(env?.KODEKS_EVAL_REPOSITORY).valid;
 }
 
 function jsonResponse(body, status, headers = {}) {
@@ -284,7 +295,13 @@ function retryDelaySeconds(attempts) {
   return Math.min(MAX_RETRY_SECONDS, BASE_RETRY_SECONDS * 2 ** Math.min(10, attempt - 1));
 }
 
-async function deliverMessage(msg, relayUrl, signingKey) {
+function isEvalPullRequest(bodyData, evalRepo) {
+  if (!evalRepo || bodyData.event !== "pull_request") return false;
+  const repo = bodyData.payload.repository;
+  return isPlainObject(repo) && isValidFullName(repo.full_name) && repo.full_name.toLowerCase() === evalRepo;
+}
+
+async function deliverMessage(msg, relayUrl, signingKey, evalTarget = null) {
   const bodyData = msg?.body;
   if (
     !isPlainObject(bodyData) ||
@@ -294,6 +311,11 @@ async function deliverMessage(msg, relayUrl, signingKey) {
   ) {
     return false;
   }
+
+  const targetUrl =
+    evalTarget && isEvalPullRequest(bodyData, evalTarget.repo)
+      ? evalTarget.relayUrl
+      : relayUrl;
 
   const envelope = JSON.stringify({
     event: bodyData.event,
@@ -313,7 +335,7 @@ async function deliverMessage(msg, relayUrl, signingKey) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("Relay timeout")), RELAY_TIMEOUT_MS);
   try {
-    const res = await fetch(relayUrl, {
+    const res = await fetch(targetUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -519,8 +541,13 @@ export default {
       return;
     }
 
+    const evalRepo = parseEvalRepository(env?.KODEKS_EVAL_REPOSITORY).repo;
+    const evalTarget = evalRepo
+      ? { repo: evalRepo, relayUrl: `${new URL(relayUrl).origin}/webhook/relay/evaluation` }
+      : null;
+
     for (const msg of messages) {
-      const ok = await deliverMessage(msg, relayUrl, signingKey);
+      const ok = await deliverMessage(msg, relayUrl, signingKey, evalTarget);
       if (ok) {
         msg.ack();
       } else {

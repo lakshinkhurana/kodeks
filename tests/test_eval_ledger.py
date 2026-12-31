@@ -15,10 +15,12 @@ import pymongo
 from bson.errors import BSONError, InvalidBSON, InvalidDocument
 from pymongo import ReadPreference, WriteConcern
 from pymongo.errors import AutoReconnect, DuplicateKeyError, PyMongoError, WriteConcernError
+from pymongo.read_concern import ReadConcern
 
 from core.eval_ledger import (
     MAX_SPEC_BYTES,
     EvaluationBudgetDenied,
+    EvaluationBudgetUnavailable,
     EvaluationCaseSpec,
     EvaluationLedger,
     EvaluationSpec,
@@ -514,7 +516,15 @@ class EvaluationLedgerTests(unittest.TestCase):
             ledger.prepare()
 
         self.assertTrue(any(c.get("write_concern") == WriteConcern(w="majority") for c in calls))
-        self.assertTrue(any(c.get("read_preference") == ReadPreference.PRIMARY for c in calls))
+        self.assertTrue(
+            any(
+                c.get("read_preference") == ReadPreference.PRIMARY
+                and c.get("read_concern") == ReadConcern("majority")
+                for c in calls
+            )
+        )
+        self.assertEqual(ledger._read_collection.read_preference, ReadPreference.PRIMARY)
+        self.assertEqual(ledger._read_collection.read_concern, ReadConcern("majority"))
 
         # Minimal mock without with_options still succeeds
         minimal = _MinimalCollectionWithoutWithOptions(self.raw_col)
@@ -870,8 +880,176 @@ class EvaluationLedgerTests(unittest.TestCase):
         ledger = EvaluationLedger(self.col, self.spec)
         ledger.prepare()
         self.raw_col.update_one({"_id": self.spec.id}, {"$set": {"fingerprint": "1" * 64}})
-        with self.assertRaises(EvaluationBudgetDenied):
+        with self.assertRaises(EvaluationBudgetUnavailable):
             ledger.read()
+
+    def test_unavailable_is_subclass_of_denied(self):
+        self.assertTrue(issubclass(EvaluationBudgetUnavailable, EvaluationBudgetDenied))
+        self.assertIsNot(EvaluationBudgetUnavailable, EvaluationBudgetDenied)
+
+    def test_invalid_spec_and_arguments_raise_base_denied_not_unavailable(self):
+        failing_col = _FailingCollection(AssertionError("should not touch DB"), fail_on="never")
+        for bad_spec in (None, "bad"):
+            with self.assertRaises(EvaluationBudgetDenied) as ctx:
+                EvaluationLedger(failing_col, bad_spec)  # type: ignore[arg-type]
+            self.assertNotIsInstance(ctx.exception, EvaluationBudgetUnavailable)
+
+        ledger = EvaluationLedger(failing_col, self.spec)
+        for bad_case, bad_arm in (("O07", "kodeks"), ("O01", "baseline"), (None, "kodeks"), ("O01", None)):
+            with self.subTest(bad_case=bad_case, bad_arm=bad_arm):
+                with self.assertRaises(EvaluationBudgetDenied) as ctx:
+                    ledger.reserve(bad_case, bad_arm)  # type: ignore[arg-type]
+                self.assertNotIsInstance(ctx.exception, EvaluationBudgetUnavailable)
+        self.assertEqual(failing_col.calls, {"insert_one": 0, "find_one": 0, "find_one_and_update": 0})
+
+    def test_storage_and_unprepared_or_corrupted_errors_raise_unavailable(self):
+        # Unprepared reserve raises EvaluationBudgetUnavailable and does not initialize doc.
+        ledger = EvaluationLedger(self.col, self.spec)
+        with self.assertRaises(EvaluationBudgetUnavailable):
+            ledger.reserve("O01", "kodeks")
+        self.assertEqual(self.raw_col.count_documents({}), 0)
+
+        # Invalid collection raises EvaluationBudgetUnavailable.
+        with self.assertRaises(EvaluationBudgetUnavailable):
+            EvaluationLedger(None, self.spec)
+
+        # PyMongoError / BSONError in prepare / read / reserve raise EvaluationBudgetUnavailable.
+        secret_msg = "mongodb://eval_user:SuperSecret99@mongo.internal/kodeks"
+        for method, exc in (
+            ("insert_one", AutoReconnect(secret_msg)),
+            ("find_one", InvalidBSON(secret_msg)),
+            ("find_one_and_update", WriteConcernError(secret_msg)),
+        ):
+            col = _FailingCollection(exc, fail_on=method)
+            err_ledger = EvaluationLedger(col, self.spec)
+            with self.assertRaises(EvaluationBudgetUnavailable) as ctx:
+                if method == "insert_one":
+                    err_ledger.prepare()
+                elif method == "find_one":
+                    err_ledger.read()
+                else:
+                    err_ledger.reserve("O01", "kodeks")
+            self.assertNotIn("SuperSecret99", str(ctx.exception))
+            self.assertIsNone(ctx.exception.__cause__)
+
+        # DuplicateKeyError followed by missing doc or read error in prepare raises EvaluationBudgetUnavailable.
+        class _DupThenNone:
+            def insert_one(self, *a, **kw):
+                raise DuplicateKeyError("dup")
+            def find_one(self, *a, **kw):
+                return None
+            def find_one_and_update(self, *a, **kw):
+                return None
+
+        with self.assertRaises(EvaluationBudgetUnavailable):
+            EvaluationLedger(_DupThenNone(), self.spec).prepare()
+
+        # Metadata mismatches (repository, repository_id, base_sha, fingerprint) raise EvaluationBudgetUnavailable.
+        for bad_field in (
+            {"fingerprint": "0" * 64},
+            {"repository": "other/repo"},
+            {"repository_id": 999999},
+            {"base_sha": "b" * 40},
+        ):
+            with self.subTest(bad_field=bad_field):
+                col = mongomock.MongoClient().kodeks.eval_mismatch
+                m_ledger = EvaluationLedger(col, self.spec)
+                m_ledger.prepare()
+                col.update_one({"_id": self.spec.id}, {"$set": bad_field})
+                with self.assertRaises(EvaluationBudgetUnavailable):
+                    m_ledger.prepare()
+                with self.assertRaises(EvaluationBudgetUnavailable):
+                    m_ledger.read()
+                with self.assertRaises(EvaluationBudgetUnavailable):
+                    m_ledger.reserve("O01", "kodeks")
+
+    def test_reserve_none_fallback_distinguishes_exhausted_vs_ambiguous_vs_corrupt(self):
+        # 1. Confirmed case-arm / arm / total exhaustion raises exact EvaluationBudgetDenied (not Unavailable).
+        ledger = EvaluationLedger(self.col, self.spec)
+        ledger.prepare()
+        for idx in range(3):
+            self.assertEqual(ledger.reserve("O01", "kodeks"), idx + 1)
+
+        with self.assertRaises(EvaluationBudgetDenied) as ctx:
+            ledger.reserve("O01", "kodeks")
+        self.assertNotIsInstance(ctx.exception, EvaluationBudgetUnavailable)
+        self.assertEqual(ledger.read()["total"], 3)
+
+        # Fill remaining budget to test arm and total caps.
+        for cid in CASE_IDS[1:]:
+            for _ in range(3):
+                ledger.reserve(cid, "kodeks")
+        with self.assertRaises(EvaluationBudgetDenied) as ctx:
+            ledger.reserve("O02", "kodeks")
+        self.assertNotIsInstance(ctx.exception, EvaluationBudgetUnavailable)
+
+        for cid in CASE_IDS:
+            ledger.reserve(cid, "diff_only")
+        with self.assertRaises(EvaluationBudgetDenied) as ctx:
+            ledger.reserve("O06", "diff_only")
+        self.assertNotIsInstance(ctx.exception, EvaluationBudgetUnavailable)
+        self.assertEqual(ledger.read()["total"], 24)
+
+        # 2. Ambiguous None when snapshot still has room raises EvaluationBudgetUnavailable and preserves debits.
+        col2 = mongomock.MongoClient().kodeks.eval_ambiguous
+        ledger2 = EvaluationLedger(col2, self.spec)
+        ledger2.prepare()
+        self.assertEqual(ledger2.reserve("O01", "kodeks"), 1)
+        before_doc = copy.deepcopy(col2.find_one({"_id": self.spec.id}))
+
+        class _AmbiguousReserveCol:
+            def __init__(self, inner):
+                self._inner = inner
+                self.find_calls = 0
+                self.insert_calls = 0
+                self.update_calls = 0
+
+            def insert_one(self, *a, **kw):
+                self.insert_calls += 1
+                return self._inner.insert_one(*a, **kw)
+
+            def find_one(self, *a, **kw):
+                self.find_calls += 1
+                return self._inner.find_one(*a, **kw)
+
+            def find_one_and_update(self, *a, **kw):
+                return None
+
+            def update_one(self, *a, **kw):
+                self.update_calls += 1
+                return self._inner.update_one(*a, **kw)
+
+        ambiguous_col = _AmbiguousReserveCol(col2)
+        ambiguous_ledger = EvaluationLedger(ambiguous_col, self.spec)
+        with self.assertRaises(EvaluationBudgetUnavailable):
+            ambiguous_ledger.reserve("O01", "kodeks")
+        self.assertEqual(ambiguous_col.find_calls, 1)
+        self.assertEqual(ambiguous_col.insert_calls, 0)
+        self.assertEqual(ambiguous_col.update_calls, 0)
+        self.assertEqual(col2.find_one({"_id": self.spec.id}), before_doc)
+
+        # 3. find_one error during reserve None fallback raises EvaluationBudgetUnavailable without retry.
+        class _FallbackReadErrCol(_AmbiguousReserveCol):
+            def find_one(self, *a, **kw):
+                self.find_calls += 1
+                raise AutoReconnect("mongodb://user:SecretPass@db.local/kodeks")
+
+        err_fallback_col = _FallbackReadErrCol(col2)
+        with self.assertRaises(EvaluationBudgetUnavailable) as ctx:
+            EvaluationLedger(err_fallback_col, self.spec).reserve("O01", "kodeks")
+        self.assertEqual(err_fallback_col.find_calls, 1)
+        self.assertNotIn("SecretPass", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+
+        # 4. Inconsistent post-update document returned by find_one_and_update raises EvaluationBudgetUnavailable.
+        class _BadPostUpdateCol(_AmbiguousReserveCol):
+            def find_one_and_update(self, *a, **kw):
+                bad = copy.deepcopy(before_doc)
+                bad["total"] = 99
+                return bad
+
+        with self.assertRaises(EvaluationBudgetUnavailable):
+            EvaluationLedger(_BadPostUpdateCol(col2), self.spec).reserve("O01", "kodeks")
 
 
 if __name__ == "__main__":

@@ -983,3 +983,393 @@ test("queue handles mixed batch results and misconfigured env safely", async () 
   assert.equal(badMsg.acks.length, 0);
   assert.deepEqual(badMsg.retries, [{ delaySeconds: 15 }, { delaySeconds: 15 }]);
 });
+
+test("queue routes matching pull_request for KODEKS_EVAL_REPOSITORY case-insensitively to /webhook/relay/evaluation with valid envelope and HMAC", async () => {
+  const env = {
+    KODEKS_RELAY_SECRET: RELAY_SECRET,
+    RELAY_URL: "https://kodeks-api-fr0d.onrender.com:8443/v1/webhook/relay?ignored=1#frag",
+    KODEKS_EVAL_REPOSITORY: "Bench-Org/Eval-Repo",
+  };
+  const calls = [];
+  const origDateNow = Date.now;
+  Date.now = () => 1_700_000_123_900;
+
+  try {
+    await withMockFetch(async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ status: "accepted" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    }, async () => {
+      const msg = makeQueueMessage({
+        event: "pull_request",
+        delivery: DELIVERY_ID,
+        payload: {
+          action: "opened",
+          installation: { id: 99 },
+          repository: { full_name: "bench-org/EVAL-repo" },
+          pull_request: { number: 17, head: { sha: SHA40 }, base: { ref: "main" } },
+        },
+      }, 1);
+
+      await worker.queue({ queue: "kodeks-webhooks", messages: [msg] }, env);
+      assert.equal(msg.acks.length, 1);
+      assert.equal(msg.retries.length, 0);
+    });
+  } finally {
+    Date.now = origDateNow;
+  }
+
+  assert.equal(calls.length, 1);
+  const { url, init } = calls[0];
+  assert.equal(url, "https://kodeks-api-fr0d.onrender.com:8443/webhook/relay/evaluation");
+  assert.equal(init.method, "POST");
+  assert.equal(init.redirect, "manual");
+  assert.ok(init.signal instanceof AbortSignal);
+  assert.equal(init.headers["Content-Type"], "application/json");
+
+  const parsed = JSON.parse(init.body);
+  assert.deepEqual(parsed, {
+    event: "pull_request",
+    delivery: DELIVERY_ID,
+    payload: {
+      action: "opened",
+      installation: { id: 99 },
+      repository: { full_name: "bench-org/EVAL-repo" },
+      pull_request: { number: 17, head: { sha: SHA40 }, base: { ref: "main" } },
+    },
+    sent_at: 1_700_000_123,
+  });
+  assert.equal(
+    init.headers["X-Kodeks-Signature-256"],
+    signHex(RELAY_SECRET, Buffer.from(init.body, "utf8")),
+  );
+});
+
+test("queue does not fall back to /webhook/relay when /webhook/relay/evaluation returns 404, 5xx, bad response, network error, or timeout", async () => {
+  const env = {
+    KODEKS_RELAY_SECRET: RELAY_SECRET,
+    RELAY_URL,
+    KODEKS_EVAL_REPOSITORY: "bench-org/eval-repo",
+  };
+  const evalPrBody = {
+    event: "pull_request",
+    delivery: DELIVERY_ID,
+    payload: {
+      action: "synchronize",
+      installation: { id: 12 },
+      repository: { full_name: "Bench-Org/Eval-Repo" },
+      pull_request: { number: 4, head: { sha: SHA64 }, base: { ref: "main" } },
+    },
+  };
+
+  const failureCases = [
+    { attempts: 1, expectedDelay: 15, fetchImpl: async () => new Response("Not Found", { status: 404 }) },
+    { attempts: 2, expectedDelay: 30, fetchImpl: async () => new Response("", { status: 503 }) },
+    { attempts: 3, expectedDelay: 60, fetchImpl: async () => new Response("", { status: 500 }) },
+    {
+      attempts: 4,
+      expectedDelay: 120,
+      fetchImpl: async () => new Response('{"status":"accepted"}', { status: 200 }),
+    },
+    {
+      attempts: 5,
+      expectedDelay: 240,
+      fetchImpl: async () => new Response('{"status":"ignored"}', { status: 202 }),
+    },
+    {
+      attempts: 6,
+      expectedDelay: 480,
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location: RELAY_URL } }),
+    },
+    {
+      attempts: 7,
+      expectedDelay: 960,
+      fetchImpl: async () => {
+        throw new TypeError("connection reset");
+      },
+    },
+  ];
+
+  for (const c of failureCases) {
+    const calledUrls = [];
+    await withMockFetch(async (url, init) => {
+      calledUrls.push(url);
+      return await c.fetchImpl(url, init);
+    }, async () => {
+      const msg = makeQueueMessage(evalPrBody, c.attempts);
+      await worker.queue({ queue: "kodeks-webhooks", messages: [msg] }, env);
+      assert.deepEqual(calledUrls, ["https://kodeks-api-fr0d.onrender.com/webhook/relay/evaluation"]);
+      assert.equal(msg.acks.length, 0);
+      assert.deepEqual(msg.retries, [{ delaySeconds: c.expectedDelay }]);
+    });
+  }
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const recordedDelays = [];
+  const timeoutUrls = [];
+  try {
+    globalThis.setTimeout = (fn, ms) => {
+      recordedDelays.push(ms);
+      const handle = { cleared: false };
+      queueMicrotask(() => {
+        if (!handle.cleared) fn();
+      });
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      if (handle && typeof handle === "object") handle.cleared = true;
+    };
+
+    await withMockFetch(async (url, init) => {
+      timeoutUrls.push(url);
+      return await new Promise((_, reject) => {
+        init.signal.addEventListener(
+          "abort",
+          () => reject(init.signal.reason ?? new Error("aborted")),
+          { once: true },
+        );
+      });
+    }, async () => {
+      const msg = makeQueueMessage(evalPrBody, 1);
+      await worker.queue({ queue: "kodeks-webhooks", messages: [msg] }, env);
+      assert.deepEqual(recordedDelays, [85_000]);
+      assert.deepEqual(timeoutUrls, ["https://kodeks-api-fr0d.onrender.com/webhook/relay/evaluation"]);
+      assert.equal(msg.acks.length, 0);
+      assert.deepEqual(msg.retries, [{ delaySeconds: 15 }]);
+    });
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("queue keeps ordinary pull_request, push (including eval repo), and ping on configured RELAY_URL", async () => {
+  const envWithEval = {
+    KODEKS_RELAY_SECRET: RELAY_SECRET,
+    RELAY_URL,
+    KODEKS_EVAL_REPOSITORY: "bench-org/eval-repo",
+  };
+  const calledUrls = [];
+  const msgs = [
+    makeQueueMessage({
+      event: "pull_request",
+      delivery: DELIVERY_ID,
+      payload: {
+        action: "opened",
+        installation: { id: 1 },
+        repository: { full_name: "Bench-Org/Eval-Repo" },
+        pull_request: { number: 1, head: { sha: SHA40 }, base: { ref: "main" } },
+      },
+    }),
+    makeQueueMessage({
+      event: "pull_request",
+      delivery: DELIVERY_ID,
+      payload: {
+        action: "opened",
+        installation: { id: 1 },
+        repository: { full_name: "ordinary-org/ordinary-repo" },
+        pull_request: { number: 2, head: { sha: SHA40 }, base: { ref: "main" } },
+      },
+    }),
+    makeQueueMessage({
+      event: "push",
+      delivery: DELIVERY_ID,
+      payload: {
+        ref: "refs/heads/main",
+        after: SHA40,
+        installation: { id: 1 },
+        repository: { full_name: "Bench-Org/Eval-Repo", default_branch: "main" },
+      },
+    }),
+    makeQueueMessage({
+      event: "ping",
+      delivery: DELIVERY_ID,
+      payload: {},
+    }),
+    makeQueueMessage({
+      event: "pull_request",
+      delivery: DELIVERY_ID,
+      payload: {
+        action: "opened",
+        installation: { id: 1 },
+        repository: null,
+        pull_request: { number: 3, head: { sha: SHA40 }, base: { ref: "main" } },
+      },
+    }),
+  ];
+
+  await withMockFetch(async (url) => {
+    calledUrls.push(url);
+    return new Response('{"status":"accepted"}', { status: 202 });
+  }, async () => {
+    await worker.queue({ queue: "kodeks-webhooks", messages: msgs }, envWithEval);
+  });
+
+  assert.deepEqual(calledUrls, [
+    "https://kodeks-api-fr0d.onrender.com/webhook/relay/evaluation",
+    RELAY_URL,
+    RELAY_URL,
+    RELAY_URL,
+    RELAY_URL,
+  ]);
+  for (const msg of msgs) {
+    assert.equal(msg.acks.length, 1);
+    assert.equal(msg.retries.length, 0);
+  }
+
+  // When KODEKS_EVAL_REPOSITORY is unset (undefined), matching repo PR goes to RELAY_URL
+  const unsetUrls = [];
+  const unsetMsg = makeQueueMessage(msgs[0].body);
+  await withMockFetch(async (url) => {
+    unsetUrls.push(url);
+    return new Response('{"status":"accepted"}', { status: 202 });
+  }, async () => {
+    await worker.queue(
+      { queue: "kodeks-webhooks", messages: [unsetMsg] },
+      { KODEKS_RELAY_SECRET: RELAY_SECRET, RELAY_URL, KODEKS_EVAL_REPOSITORY: undefined },
+    );
+  });
+  assert.deepEqual(unsetUrls, [RELAY_URL]);
+  assert.equal(unsetMsg.acks.length, 1);
+});
+
+test("malformed KODEKS_EVAL_REPOSITORY fails closed on /healthz, /webhook, /backend/*, scheduled(), and queue() without network calls", async () => {
+  const badValues = [
+    "",
+    "   ",
+    " org/repo",
+    "org/repo ",
+    "\torg/repo\n",
+    null,
+    123,
+    true,
+    {},
+    "noslash",
+    "a/b/c",
+    "org/.",
+    "org/..",
+    ".org/repo",
+    "org/bad name",
+    "https://github.com/org/repo",
+  ];
+
+  let fetchCalls = 0;
+  await withMockFetch(async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+  }, async () => {
+    for (const badRepo of badValues) {
+      const env = makeEnv({ KODEKS_EVAL_REPOSITORY: badRepo });
+
+      const healthRes = await worker.fetch(new Request("https://kodeks-webhook.example/healthz"), env);
+      assert.equal(healthRes.status, 503);
+      assert.equal(healthRes.headers.get("Cache-Control"), "no-store");
+      assert.deepEqual(await healthRes.json(), { status: "misconfigured" });
+
+      const webhookRes = await worker.fetch(makeWebhookRequest({ event: "ping", body: "{}" }), env);
+      assert.equal(webhookRes.status, 503);
+      assert.equal(webhookRes.headers.get("Cache-Control"), "no-store");
+      assert.deepEqual(await webhookRes.json(), { status: "unavailable" });
+      assert.equal(env.EVENTS.sent.length, 0);
+
+      for (const path of ["/backend/healthz", "/backend/review-healthz"]) {
+        const backendRes = await worker.fetch(new Request(`https://kodeks-webhook.example${path}`), env);
+        assert.equal(backendRes.status, 503);
+        assert.equal(backendRes.headers.get("Cache-Control"), "no-store");
+        assert.deepEqual(await backendRes.json(), { status: "misconfigured" });
+      }
+
+      await assert.rejects(() => worker.scheduled({}, env), (err) => {
+        assert.ok(err instanceof Error);
+        if (typeof badRepo === "string" && badRepo.trim()) {
+          assert.equal(err.message.includes(badRepo.trim()), false);
+        }
+        return true;
+      });
+
+      const msg = makeQueueMessage({ event: "ping", delivery: DELIVERY_ID, payload: {} }, 2);
+      await worker.queue({ queue: "kodeks-webhooks", messages: [msg] }, env);
+      assert.equal(msg.acks.length, 0);
+      assert.deepEqual(msg.retries, [{ delaySeconds: 30 }]);
+    }
+  });
+  assert.equal(fetchCalls, 0);
+});
+
+test("RELAY_URL validation rejects embedded whitespace/credentials and never accepts dynamic hosts from webhooks", async () => {
+  const badRelayUrls = [
+    "https://kodeks-api-fr0d.onrender.com\t/webhook/relay",
+    "https://kodeks-api-fr0d.onrender.com/webhook/relay\n",
+    "https://kodeks-api-fr0d.onrender.com/bad path",
+    "https://kodeks-api-fr0d.onrender.com/bad\u0085path",
+    "https://user@evil.example/webhook/relay",
+    "https://@evil.example/webhook/relay",
+  ];
+
+  let badFetchCalls = 0;
+  await withMockFetch(async () => {
+    badFetchCalls += 1;
+    return new Response('{"status":"accepted"}', { status: 202 });
+  }, async () => {
+    for (const badUrl of badRelayUrls) {
+      const env = makeEnv({ RELAY_URL: badUrl });
+      const healthRes = await worker.fetch(new Request("https://kodeks-webhook.example/healthz"), env);
+      assert.equal(healthRes.status, 503);
+      const webhookRes = await worker.fetch(makeWebhookRequest({ event: "ping", body: "{}" }), env);
+      assert.equal(webhookRes.status, 503);
+      const msg = makeQueueMessage({ event: "ping", delivery: DELIVERY_ID, payload: {} }, 1);
+      await worker.queue({ queue: "kodeks-webhooks", messages: [msg] }, env);
+      assert.deepEqual(msg.retries, [{ delaySeconds: 15 }]);
+    }
+  });
+  assert.equal(badFetchCalls, 0);
+
+  // Spoofed headers and payload URLs cannot redirect relay destination away from configured RELAY_URL
+  const env = makeEnv({ KODEKS_EVAL_REPOSITORY: "bench-org/eval-repo" });
+  const webhookReq = makeWebhookRequest({
+    event: "pull_request",
+    body: JSON.stringify({
+      action: "opened",
+      relay_url: "https://evil.example/steal",
+      installation: { id: 5 },
+      repository: {
+        full_name: "Bench-Org/Eval-Repo",
+        url: "https://evil.example/repo",
+        html_url: "https://evil.example/html",
+      },
+      pull_request: {
+        number: 8,
+        url: "https://evil.example/pr",
+        head: { sha: SHA40 },
+        base: { ref: "main" },
+      },
+    }),
+    extraHeaders: {
+      Host: "evil.example",
+      "X-Forwarded-Host": "evil.example",
+      Origin: "https://evil.example",
+      Referer: "https://evil.example/hook",
+    },
+  });
+
+  const acceptRes = await worker.fetch(webhookReq, env);
+  assert.equal(acceptRes.status, 202);
+  assert.equal(env.EVENTS.sent.length, 1);
+
+  const deliveredUrls = [];
+  const queuedMsg = makeQueueMessage({
+    ...env.EVENTS.sent[0],
+    relay_url: "https://evil.example/tampered",
+  });
+  await withMockFetch(async (url) => {
+    deliveredUrls.push(url);
+    return new Response('{"status":"accepted"}', { status: 202 });
+  }, async () => {
+    await worker.queue({ queue: "kodeks-webhooks", messages: [queuedMsg] }, env);
+  });
+  assert.deepEqual(deliveredUrls, ["https://kodeks-api-fr0d.onrender.com/webhook/relay/evaluation"]);
+  assert.equal(queuedMsg.acks.length, 1);
+});

@@ -16,6 +16,7 @@ from pymongo import ReadPreference, ReturnDocument, WriteConcern
 from pymongo.collection import Collection as PyMongoCollection
 from pymongo.database import Database as PyMongoDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from pymongo.read_concern import ReadConcern
 
 _REJECTED_DB_CLIENT_TYPES: list[type[Any]] = [PyMongoClient, PyMongoDatabase]
 _COLLECTION_OBJECT_TYPES: list[type[Any]] = [PyMongoCollection]
@@ -80,6 +81,10 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$", re.ASCII)
 
 class EvaluationBudgetDenied(Exception):
     """Raised when evaluation budget is exhausted or ledger invariants fail."""
+
+
+class EvaluationBudgetUnavailable(EvaluationBudgetDenied):
+    """Raised when evaluation budget storage or ledger state is unavailable or inconsistent."""
 
 
 @dataclass(frozen=True)
@@ -321,28 +326,28 @@ def _is_nonneg_int(value: Any) -> bool:
 
 def _validate_collection(collection: Any) -> None:
     if collection is None or isinstance(collection, _REJECTED_COLLECTION_TYPES):
-        raise EvaluationBudgetDenied("Invalid evaluation ledger collection")
+        raise EvaluationBudgetUnavailable("Invalid evaluation ledger collection")
     for method in ("insert_one", "find_one", "find_one_and_update"):
         try:
             attr = getattr(collection, method, None)
             if not callable(attr) or isinstance(
                 attr, _PYMONGO_COLLECTION_TYPES + _REJECTED_COLLECTION_TYPES
             ):
-                raise EvaluationBudgetDenied("Invalid evaluation ledger collection")
+                raise EvaluationBudgetUnavailable("Invalid evaluation ledger collection")
             if (
                 not getattr(type(attr), "__module__", "").startswith("unittest.mock")
                 and (hasattr(attr, "database") or hasattr(attr, "full_name"))
             ):
-                raise EvaluationBudgetDenied("Invalid evaluation ledger collection")
+                raise EvaluationBudgetUnavailable("Invalid evaluation ledger collection")
         except _COLLECTION_PROBE_ERRORS:
-            raise EvaluationBudgetDenied("Invalid evaluation ledger collection") from None
+            raise EvaluationBudgetUnavailable("Invalid evaluation ledger collection") from None
 
 
 def _configure_collection(collection: Any, **options: Any) -> Any:
     try:
         with_options = getattr(collection, "with_options", None)
     except _COLLECTION_PROBE_ERRORS:
-        raise EvaluationBudgetDenied("Failed to configure evaluation ledger collection options") from None
+        raise EvaluationBudgetUnavailable("Failed to configure evaluation ledger collection options") from None
     if not callable(with_options):
         return collection
     if getattr(type(collection), "__module__", "") == "unittest.mock" and "with_options" not in getattr(
@@ -352,91 +357,91 @@ def _configure_collection(collection: Any, **options: Any) -> Any:
     try:
         configured = with_options(**options)
     except _COLLECTION_PROBE_ERRORS:
-        raise EvaluationBudgetDenied("Failed to configure evaluation ledger collection options") from None
+        raise EvaluationBudgetUnavailable("Failed to configure evaluation ledger collection options") from None
     _validate_collection(configured)
     return configured
 
 
 def _validate_ledger_doc(doc: Any, spec: EvaluationSpec) -> tuple[int, dict[str, int], dict[str, dict[str, int]], list[dict[str, str]]]:
     if not isinstance(doc, Mapping) or doc.get("_id") != spec.id:
-        raise EvaluationBudgetDenied("Evaluation ledger document is invalid")
+        raise EvaluationBudgetUnavailable("Evaluation ledger document is invalid")
 
     doc_fp = doc.get("fingerprint")
     if not isinstance(doc_fp, str) or not hmac.compare_digest(doc_fp, spec.fingerprint):
-        raise EvaluationBudgetDenied("Evaluation spec fingerprint mismatch")
+        raise EvaluationBudgetUnavailable("Evaluation spec fingerprint mismatch")
 
     if "repository" in doc and doc["repository"] != spec.repository:
-        raise EvaluationBudgetDenied("Evaluation ledger repository mismatch")
+        raise EvaluationBudgetUnavailable("Evaluation ledger repository mismatch")
     if "repository_id" in doc:
         rid = doc["repository_id"]
         if not isinstance(rid, int) or isinstance(rid, bool) or rid != spec.repository_id:
-            raise EvaluationBudgetDenied("Evaluation ledger repository_id mismatch")
+            raise EvaluationBudgetUnavailable("Evaluation ledger repository_id mismatch")
     if "base_sha" in doc and doc["base_sha"] != spec.base_sha:
-        raise EvaluationBudgetDenied("Evaluation ledger base_sha mismatch")
+        raise EvaluationBudgetUnavailable("Evaluation ledger base_sha mismatch")
 
     total_raw = doc.get("total")
     if not _is_nonneg_int(total_raw) or int(total_raw) > TOTAL_CAP:
-        raise EvaluationBudgetDenied("Evaluation ledger total counter corrupted")
+        raise EvaluationBudgetUnavailable("Evaluation ledger total counter corrupted")
     total = int(total_raw)
 
     arms_raw = doc.get("arms")
     if not isinstance(arms_raw, Mapping) or set(arms_raw.keys()) != set(ARMS):
-        raise EvaluationBudgetDenied("Evaluation ledger arm counters corrupted")
+        raise EvaluationBudgetUnavailable("Evaluation ledger arm counters corrupted")
     arms: dict[str, int] = {}
     for arm_name in ARMS:
         val = arms_raw.get(arm_name)
         if not _is_nonneg_int(val) or int(val) > _ARM_CAPS[arm_name]:
-            raise EvaluationBudgetDenied("Evaluation ledger arm counter corrupted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger arm counter corrupted")
         arms[arm_name] = int(val)
     if arms["kodeks"] + arms["diff_only"] != total:
-        raise EvaluationBudgetDenied("Evaluation ledger arm sum mismatch")
+        raise EvaluationBudgetUnavailable("Evaluation ledger arm sum mismatch")
 
     case_arms_raw = doc.get("case_arms")
     if not isinstance(case_arms_raw, Mapping) or set(case_arms_raw.keys()) != _CASE_ID_SET:
-        raise EvaluationBudgetDenied("Evaluation ledger case_arms corrupted")
+        raise EvaluationBudgetUnavailable("Evaluation ledger case_arms corrupted")
     case_arms: dict[str, dict[str, int]] = {}
     for cid in CASE_IDS:
         per_case = case_arms_raw.get(cid)
         if not isinstance(per_case, Mapping) or set(per_case.keys()) != set(ARMS):
-            raise EvaluationBudgetDenied("Evaluation ledger case_arms entry corrupted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger case_arms entry corrupted")
         case_arms[cid] = {}
         for arm_name in ARMS:
             val = per_case.get(arm_name)
             if not _is_nonneg_int(val) or int(val) > _CASE_ARM_CAPS[arm_name]:
-                raise EvaluationBudgetDenied("Evaluation ledger case_arms counter corrupted")
+                raise EvaluationBudgetUnavailable("Evaluation ledger case_arms counter corrupted")
             case_arms[cid][arm_name] = int(val)
 
     for arm_name in ARMS:
         if sum(case_arms[cid][arm_name] for cid in CASE_IDS) != arms[arm_name]:
-            raise EvaluationBudgetDenied("Evaluation ledger case_arms sum mismatch")
+            raise EvaluationBudgetUnavailable("Evaluation ledger case_arms sum mismatch")
 
     debits_raw = doc.get("debits")
     if not isinstance(debits_raw, list) or len(debits_raw) != total:
-        raise EvaluationBudgetDenied("Evaluation ledger debits history corrupted")
+        raise EvaluationBudgetUnavailable("Evaluation ledger debits history corrupted")
 
     tally = {(cid, arm_name): 0 for cid in CASE_IDS for arm_name in ARMS}
     attempts: list[dict[str, str]] = []
     for entry in debits_raw:
         if not isinstance(entry, Mapping):
-            raise EvaluationBudgetDenied("Evaluation ledger debit entry corrupted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger debit entry corrupted")
         cid = entry.get("case_id")
         arm_name = entry.get("arm")
         ts = entry.get("timestamp")
         if cid not in _CASE_ID_SET or arm_name not in _ARM_CAPS:
-            raise EvaluationBudgetDenied("Evaluation ledger debit attribution corrupted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger debit attribution corrupted")
         if not isinstance(ts, str) or not ts.strip() or ts != ts.strip():
-            raise EvaluationBudgetDenied("Evaluation ledger debit timestamp corrupted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger debit timestamp corrupted")
         try:
             datetime.fromisoformat(ts)
         except ValueError:
-            raise EvaluationBudgetDenied("Evaluation ledger debit timestamp corrupted") from None
+            raise EvaluationBudgetUnavailable("Evaluation ledger debit timestamp corrupted") from None
         tally[(cid, arm_name)] += 1
         attempts.append({"case_id": cid, "arm": arm_name, "timestamp": ts})
 
     for cid in CASE_IDS:
         for arm_name in ARMS:
             if tally[(cid, arm_name)] != case_arms[cid][arm_name]:
-                raise EvaluationBudgetDenied("Evaluation ledger debit tally mismatch")
+                raise EvaluationBudgetUnavailable("Evaluation ledger debit tally mismatch")
 
     return total, arms, case_arms, attempts
 
@@ -506,7 +511,9 @@ class EvaluationLedger:
             collection, write_concern=WriteConcern(w="majority")
         )
         self._read_collection = _configure_collection(
-            collection, read_preference=ReadPreference.PRIMARY
+            collection,
+            read_preference=ReadPreference.PRIMARY,
+            read_concern=ReadConcern("majority"),
         )
 
     @property
@@ -534,15 +541,15 @@ class EvaluationLedger:
         except DuplicateKeyError:
             pass
         except (PyMongoError, BSONError):
-            raise EvaluationBudgetDenied("Evaluation database write failed during prepare") from None
+            raise EvaluationBudgetUnavailable("Evaluation database write failed during prepare") from None
 
         try:
             existing = self._read_collection.find_one({"_id": spec.id})
         except (PyMongoError, BSONError):
-            raise EvaluationBudgetDenied("Evaluation database read failed during prepare") from None
+            raise EvaluationBudgetUnavailable("Evaluation database read failed during prepare") from None
 
         if existing is None:
-            raise EvaluationBudgetDenied("Evaluation ledger document missing after conflict")
+            raise EvaluationBudgetUnavailable("Evaluation ledger document missing after conflict")
         _validate_ledger_doc(existing, spec)
 
     def reserve(self, case_id: str, arm: str) -> int:
@@ -598,10 +605,23 @@ class EvaluationLedger:
                 return_document=ReturnDocument.AFTER,
             )
         except (PyMongoError, BSONError):
-            raise EvaluationBudgetDenied("Evaluation database write failed during reserve") from None
+            raise EvaluationBudgetUnavailable("Evaluation database write failed during reserve") from None
 
         if updated is None:
-            raise EvaluationBudgetDenied("Evaluation budget denied or ledger not prepared")
+            try:
+                doc = self._read_collection.find_one({"_id": spec.id})
+            except (PyMongoError, BSONError):
+                raise EvaluationBudgetUnavailable("Evaluation database read failed during reserve") from None
+            if doc is None:
+                raise EvaluationBudgetUnavailable("Evaluation ledger is not prepared")
+            total, arms, case_arms, _ = _validate_ledger_doc(doc, spec)
+            if (
+                total >= TOTAL_CAP
+                or arms[arm] >= _ARM_CAPS[arm]
+                or case_arms[case_id][arm] >= _CASE_ARM_CAPS[arm]
+            ):
+                raise EvaluationBudgetDenied("Evaluation budget exhausted")
+            raise EvaluationBudgetUnavailable("Evaluation ledger update failed with remaining capacity")
 
         total, _, _, _ = _validate_ledger_doc(updated, spec)
         return total
@@ -612,7 +632,7 @@ class EvaluationLedger:
         try:
             doc = self._read_collection.find_one({"_id": spec.id})
         except (PyMongoError, BSONError):
-            raise EvaluationBudgetDenied("Evaluation database read failed") from None
+            raise EvaluationBudgetUnavailable("Evaluation database read failed") from None
 
         if doc is None:
             return _build_snapshot(
