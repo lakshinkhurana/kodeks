@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pymongo.errors import PyMongoError
 from starlette.requests import ClientDisconnect
+from core.review_evaluation import ReviewEvaluation, router as review_evaluation_router
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
@@ -41,7 +42,13 @@ async def lifespan(app: FastAPI):
         logger.info("Using durable MongoDB review queue")
     else:
         logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
-    app.state.review_queue = ReviewQueue(durable)
+    try:
+        app.state.review_evaluation = ReviewEvaluation.configured(durable)
+    except RuntimeError:
+        if durable is not None:
+            await to_thread.run_sync(durable.close)
+        raise
+    app.state.review_queue = ReviewQueue(durable, app.state.review_evaluation)
     app.state.review_queue.start()
     recovery = asyncio.create_task(review_sync.recovery_loop()) if review_sync.configured() else None
     try:
@@ -57,6 +64,7 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(dashboard_api)
 app.include_router(dashboard_graph)
+app.include_router(review_evaluation_router)
 
 
 @app.exception_handler(DatabaseConnectionError)

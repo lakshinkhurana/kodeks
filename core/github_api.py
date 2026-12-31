@@ -30,6 +30,11 @@ def get_pr_base_sha(token: str, owner: str, repo: str, pr_number: int, head_sha:
 
 
 def get_pr_base(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> dict | None:
+    pull = get_current_pr(token, owner, repo, pr_number, head_sha)
+    return pull["base"] if pull else None
+
+
+def get_current_pr(token: str, owner: str, repo: str, pr_number: int, head_sha: str) -> dict | None:
     response = httpx.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}", headers=_headers(token), timeout=30)
     response.raise_for_status()
     data = response.json()
@@ -48,7 +53,7 @@ def get_pr_base(token: str, owner: str, repo: str, pr_number: int, head_sha: str
     base = base_data.get("sha") if isinstance(base_data, dict) else None
     if not isinstance(base, str) or not base:
         raise ValueError("GitHub PR response omitted the base commit")
-    return base_data
+    return data
 
 
 def is_current_branch_head(token: str, owner: str, repo: str, branch: str, sha: str) -> bool:
@@ -223,6 +228,8 @@ def create_pr_review(
     comments: list[dict[str, object]],
     body: str = "Kodeks automated review",
     event: str = "COMMENT",
+    *,
+    retry_transient: bool = False,
 ) -> dict | None:
     if not comments and not body:
         return None
@@ -240,6 +247,8 @@ def create_pr_review(
             response.raise_for_status()
         return response.json()
     except httpx.HTTPError as exc:
+        if retry_transient and is_transient_api_error(exc):
+            raise
         logger.warning("Unable to publish %s/%s PR #%s review: %s", owner, repo, pr_number, exc)
         return None
 

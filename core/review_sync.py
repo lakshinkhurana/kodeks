@@ -19,16 +19,21 @@ def configured():
     return bool(os.getenv("MONGODB_URI") or os.getenv("KODEKS_QUEUE_MONGODB_URI"))
 
 
-def stage_review(installation_id, repo_id, repository, number, head_sha, findings):
+def stage_review(installation_id, repo_id, repository, number, head_sha, findings, *, checkpoint_key=None):
     now = datetime.now(timezone.utc)
-    key = uuid4().hex
+    key = checkpoint_key or uuid4().hex
     pending = {
         "_id": key, "installation_id": installation_id, "repo_id": repo_id, "repository": repository,
         "number": number, "head_sha": head_sha, "findings": findings, "created_at": now,
         "marker": f"<!-- kodeks-sync:{key} -->", "next_attempt": now + timedelta(minutes=2),
     }
-    get_dashboard_db().pending_reviews.insert_one(pending)
-    return pending
+    collection = get_dashboard_db().pending_reviews
+    if checkpoint_key is None:
+        collection.insert_one(pending)
+        return pending
+    return collection.find_one_and_update(
+        {"_id": key}, {"$setOnInsert": pending}, upsert=True, return_document=ReturnDocument.AFTER,
+    )
 
 
 def finish_review(token, pending, review):

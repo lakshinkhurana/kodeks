@@ -6,6 +6,7 @@ from uuid import uuid4
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
+from core.review_checkpoint import ReviewCheckpoint
 
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 300
@@ -18,6 +19,7 @@ class MongoReviewQueue:
         self.client.admin.command("ping")
         self.jobs = self.client.get_default_database(default="kodeks").get_collection(
             "review_jobs", write_concern=WriteConcern(w="majority"))
+        self.checkpoint = ReviewCheckpoint(self.jobs.database["review_inference_checkpoints"])
         self.jobs.create_index([("status", 1), ("available_at", 1)])
         self.jobs.create_index([("status", 1), ("lease_until", 1)])
         self.jobs.create_index([("status", 1), ("failed_at", 1)])
