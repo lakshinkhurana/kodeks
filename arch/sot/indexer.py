@@ -4,12 +4,13 @@ from __future__ import annotations
 from collections import defaultdict
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from arch.graph import (
     build_global_graph,
     get_python_files,
-    parse_file,
+    analyze_file,
+    build_registry,
 )
 from arch.sot.models import (
     DependencyEdge,
@@ -46,20 +47,30 @@ def index_repository(
     commit_sha: str = "HEAD",
     store: SourceOfTruthStore | None = None,
     repo_id: int | None = None,
+    *,
+    activate: bool = True,
+    activation_allowed: Callable[[], bool] | None = None,
+    _write_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Indexes AST facts, call edges, and dependency regions into the Source of Truth."""
     root = Path(root_dir).resolve()
     target_store = store or get_default_store(repository)
     commit_sha = _resolve_commit_sha(root, commit_sha)
+    if activate and _write_epoch is None:
+        _write_epoch = target_store.begin_activation(repository)
     files = get_python_files(root)
 
     raw_functions: list[dict[str, Any]] = []
     symbol_facts: list[SymbolFact] = []
+    modules = []
 
     for filepath in files:
-        funcs = parse_file(filepath, root)
-        raw_functions.extend(funcs)
-        for f in funcs:
+        if (module := analyze_file(filepath, root)) is None:
+            continue
+        modules.append({key: module[key] for key in ("classes", "exports")})
+        raw_functions.extend(module["functions"])
+        for f in module["functions"]:
+            f.pop("source", None)
             fact = SymbolFact(
                 id=f["id"],
                 repository=repository,
@@ -82,12 +93,13 @@ def index_repository(
             symbol_facts.append(fact)
 
     # Build call graph edges
-    raw_edges = build_global_graph(raw_functions)
+    raw_edges = build_global_graph(raw_functions, build_registry(raw_functions, modules=modules))
+    relative_paths = {f["id"]: f["rel_file"] for f in raw_functions}
     edges: list[DependencyEdge] = []
     callers_by_callee: dict[str, set[str]] = defaultdict(set)
 
     for e in raw_edges:
-        edge_id = f"{repository}:edge:{e['from']}->{e['to']}:{e['line']}"
+        edge_id = f"{repository}:edge:{e['from']}->{e['to']}:{e['line']}:{e['column']}"
         callers_by_callee[e["to"]].add(e["from"])
         edges.append(
             DependencyEdge(
@@ -95,7 +107,11 @@ def index_repository(
                 repository=repository,
                 from_symbol=e["from"],
                 to_symbol=e["to"],
-                call_site={"file": e["from_file"], "line": e["line"], "expression": e["call"]},
+                call_site={
+                    "file": relative_paths[e["from"]], "expression": e["call"],
+                    **{key: e[key] for key in ("line", "column", "keywords", "positional_count", "starred",
+                                               "result_keys", "usage", "awaited", "confidence")},
+                },
                 commit_sha=commit_sha,
             )
         )
@@ -127,7 +143,10 @@ def index_repository(
         )
         regions.append(region)
 
-    target_store.replace_snapshot(repository, commit_sha, symbol_facts, edges, regions, repo_id)
+    target_store.replace_snapshot(
+        repository, commit_sha, symbol_facts, edges, regions, repo_id,
+        activate=activate, activation_allowed=activation_allowed, write_epoch=_write_epoch,
+    )
 
     from arch.sot.verifier import record_candidate_hypothesis
     if symbol_facts:
@@ -158,6 +177,50 @@ MAX_ARCHIVE_MEMBERS = 10_000
 MAX_PYTHON_BYTES = 4 * 1024 * 1024
 
 
+def index_local_repository_commit(root_dir,repository,commit_sha,store,repo_id=None,*,
+                                  activate=True,activation_allowed=None):
+    """Index tracked Python source from the commit object, never the working files."""
+    import re
+    import subprocess
+    import tarfile
+    import tempfile
+
+    if not re.fullmatch(r"[0-9a-fA-F]{40}",commit_sha):
+        raise ValueError("A local commit SHA is required")
+    epoch=store.begin_activation(repository) if activate else None
+    with tempfile.TemporaryDirectory(prefix="sot-tree-") as temporary:
+        root=Path(temporary)
+        with subprocess.Popen(["git","archive","--format=tar",commit_sha],cwd=root_dir,
+                              stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
+            try:
+                with tarfile.open(fileobj=process.stdout,mode="r|") as archive:
+                    size=0
+                    for count,member in enumerate(archive,1):
+                        if count>MAX_ARCHIVE_MEMBERS:
+                            raise ValueError("Commit tree exceeds member limit")
+                        path=Path(member.name)
+                        if not member.isfile() or path.suffix!=".py":
+                            continue
+                        if path.is_absolute() or ".." in path.parts or member.size<0:
+                            raise ValueError("Invalid commit member")
+                        size+=member.size
+                        if size>MAX_PYTHON_BYTES:
+                            raise ValueError("Commit exceeds Python indexing budget")
+                        target=root/path
+                        target.parent.mkdir(parents=True,exist_ok=True)
+                        with archive.extractfile(member) as source:
+                            if source is None:
+                                raise ValueError("Missing commit member")
+                            target.write_bytes(source.read())
+                if process.wait()!=0:
+                    raise ValueError("Unable to archive the commit")
+            except BaseException:
+                process.kill()
+                raise
+        return index_repository(root,repository,commit_sha,store,repo_id,
+                                activate=activate,activation_allowed=activation_allowed,_write_epoch=epoch)
+
+
 def index_remote_repository_tarball(
     token: str,
     owner: str,
@@ -165,6 +228,9 @@ def index_remote_repository_tarball(
     commit_sha: str = "HEAD",
     store: SourceOfTruthStore | None = None,
     repo_id: int | None = None,
+    *,
+    activate: bool = True,
+    activation_allowed: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Downloads remote repository tarball to ephemeral tempdir, indexes SOT, and cleans up."""
     import gzip
@@ -173,6 +239,8 @@ def index_remote_repository_tarball(
     import httpx
 
     repository = f"{owner}/{repo}"
+    target_store = store or get_default_store(repository)
+    write_epoch = target_store.begin_activation(repository) if activate else None
     url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -246,7 +314,10 @@ def index_remote_repository_tarball(
 
         if not root:
             raise ValueError("Archive is empty")
-        return index_repository(tmp_path / root, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
+        return index_repository(
+            tmp_path / root, repository, commit_sha=commit_sha, store=target_store, repo_id=repo_id,
+            activate=activate, activation_allowed=activation_allowed, _write_epoch=write_epoch,
+        )
 
 
 if __name__ == "__main__":

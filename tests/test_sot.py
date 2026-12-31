@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import mongomock
+
 from arch.sot import (
     DependencyEdge,
     DependencyRegion,
@@ -23,21 +25,10 @@ class SourceOfTruthTests(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp_dir.name) / "sot.json"
         self.repo = "owner/repo"
-        self.store = SourceOfTruthStore(storage_path=self.db_path)
-        self.store.db.repositories.delete_many({"repository": self.repo})
-        self.store.db.repositories.delete_many({"_id": self.repo})
-        self.store.db.symbols.delete_many({"repository": self.repo})
-        self.store.db.edges.delete_many({"repository": self.repo})
-        self.store.db.regions.delete_many({"repository": self.repo})
-        self.store.db.hypotheses.delete_many({"repository": self.repo})
+        self.db = mongomock.MongoClient().kodeks
+        self.store = SourceOfTruthStore(storage_path=self.db_path, db=self.db)
 
     def tearDown(self):
-        self.store.db.repositories.delete_many({"repository": self.repo})
-        self.store.db.repositories.delete_many({"_id": self.repo})
-        self.store.db.symbols.delete_many({"repository": self.repo})
-        self.store.db.edges.delete_many({"repository": self.repo})
-        self.store.db.regions.delete_many({"repository": self.repo})
-        self.store.db.hypotheses.delete_many({"repository": self.repo})
         self.tmp_dir.cleanup()
 
     def test_symbol_facts_and_provenance(self):
@@ -65,7 +56,7 @@ class SourceOfTruthTests(unittest.TestCase):
         self.assertEqual(fetched.ast_hash, "sha256:abc123")
 
         # Persistence reload test
-        reloaded = SourceOfTruthStore(storage_path=self.db_path)
+        reloaded = SourceOfTruthStore(storage_path=self.db_path, db=self.db)
         self.assertIsNotNone(reloaded.get_symbol(self.repo, "core.auth.login"))
 
     def test_repository_indexing_and_regions(self):
@@ -138,12 +129,12 @@ class SourceOfTruthTests(unittest.TestCase):
         expected_path = Path("data/repos/owner_repo/sot.json")
         self.assertEqual(get_repo_storage_path("owner/repo"), expected_path)
 
-        store = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo)
+        store = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo, db=self.db)
         store.set_commit_sha(self.repo, "sha123")
         self.assertEqual(store.get_commit_sha(self.repo), "sha123")
 
-        # Reload from disk
-        reloaded = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo)
+        # Create a new store against the same database
+        reloaded = SourceOfTruthStore(storage_path=self.db_path, repository=self.repo, db=self.db)
         self.assertEqual(reloaded.get_commit_sha(self.repo), "sha123")
 
     def test_reviewer_sot_fallback_and_enrichment(self):

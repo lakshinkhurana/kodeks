@@ -15,7 +15,8 @@ load_dotenv()
 from core.diff_parser import validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import (
-    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base, get_pr_base_sha,
+    DiffLimitExceeded, create_pr_review, fetch_pr_diff, fetch_review_sources, find_review, get_default_branch,
+    get_pr_base, get_pr_base_sha,
     is_current_branch_head, is_transient_api_error, post_pr_comment,
 )
 from core.github_auth import get_installation_token
@@ -229,6 +230,46 @@ def _sot_lock(repository: str):
     return _sot_locks[hash(repository.lower()) % len(_sot_locks)]
 
 
+def _changed_sot_context(repository,changed_files,store,head_sha,base_sha,repo_id,token,diff):
+    from arch.sot import index_remote_repository_tarball
+    from arch.sot.indexer import index_local_repository_commit
+    from arch.sot.retrieval import retrieve_context
+
+    snapshot=store.get_snapshot(repository,base_sha,repo_id=repo_id)
+    if base_sha is None:
+        # A live PR supplies the validated base. Keep legacy callers bound to their known snapshot.
+        if snapshot is None:
+            return None
+        base_sha=snapshot.commit_sha
+    owner,repo=repository.split("/",1)
+    if snapshot is None or (snapshot.generation is None and token):
+        local=_resolve_local_repo_path(repo)
+        activate=False
+        guard=None
+        if token and store.get_snapshot(repository,repo_id=repo_id) is None:
+            default=get_default_branch(token,owner,repo)
+            if default and is_current_branch_head(token,owner,repo,default,base_sha):
+                activate=True
+                guard=lambda:is_current_branch_head(token,owner,repo,default,base_sha)
+        options={"commit_sha":base_sha,"store":store,"repo_id":repo_id,
+                 "activate":activate,"activation_allowed":guard}
+        if token:
+            index_remote_repository_tarball(token,owner,repo,**options)
+        elif local and _get_git_head_sha(local)==base_sha:
+            index_local_repository_commit(local,repository,**options)
+        snapshot=store.get_snapshot(repository,base_sha,repo_id=repo_id)
+        if snapshot is None:
+            return None
+
+    sources=fetch_review_sources(token,owner,repo,base_sha,head_sha,diff) if token else {}
+    result=retrieve_context(repository,changed_files,store,base_sha,diff=diff,sources=sources,
+                            repo_id=repo_id,snapshot=snapshot)
+    if result.text:
+        logger.info("SOT enriched review for %s @ %s using base SOT (len=%d)",
+                    repository,head_sha[:7],len(result.text))
+    return result.text
+
+
 def _get_sot_context_unlocked(
     repository: str,
     changed_files: list[str],
@@ -249,6 +290,8 @@ def _get_sot_context_unlocked(
             index_repository,
         )
         store = sot_store or get_default_store(repository)
+        if diff is not None:
+            return _changed_sot_context(repository,changed_files,store,pr_head_sha,base_sha,repo_id,token,diff)
 
         version_sha = store.get_commit_sha(repository)
         if (base_sha is not None and version_sha == base_sha) or (base_sha is None and store.has_symbols(repository)):
@@ -316,14 +359,17 @@ def process_push_indexing(
             if default_branch and not is_current_branch_head(token, owner, repo, default_branch, commit_sha):
                 logger.info("Skipping superseded or unavailable branch head for %s", repository)
                 return
-            from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
+            from arch.sot import get_default_store, index_remote_repository_tarball
+            from arch.sot.indexer import index_local_repository_commit
             store = get_default_store(repository)
             local_repo_dir = _resolve_local_repo_path(repo)
+            guard=(lambda: is_current_branch_head(token,owner,repo,default_branch,commit_sha)) if default_branch else None
+            options={"commit_sha":commit_sha,"store":store,"repo_id":repo_id,"activation_allowed":guard}
             if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
-                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
+                index_local_repository_commit(local_repo_dir,repository,**options)
             else:
                 token = token or get_installation_token(installation_id)
-                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store, repo_id=repo_id)
+                index_remote_repository_tarball(token,owner,repo,**options)
             logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
         response = getattr(exc, "response", None) if isinstance(exc, httpx.HTTPStatusError) else None

@@ -93,6 +93,15 @@ def ensure_indexes(db: Database) -> None:
         # Dependency regions collection
         db.regions.create_index([("repository", pymongo.ASCENDING), ("version_sha", pymongo.ASCENDING)])
 
+        # Ready revisions and abandoned stages use separate predicates.
+        db.sot_snapshots.create_index([("repository", 1), ("commit_sha", 1), ("state", 1), ("created_at", -1), ("_id", -1)])
+        db.sot_snapshots.create_index([("repository", 1), ("state", 1), ("created_at", 1)])
+        db.sot_symbols.create_index([("snapshot_id", 1), ("id", 1)], unique=True)
+        db.sot_symbols.create_index([("snapshot_id", 1), ("rel_file", 1), ("id", 1)])
+        db.sot_edges.create_index([("snapshot_id", 1), ("to_symbol", 1), ("from_symbol", 1), ("id", 1)])
+        db.sot_edges.create_index([("snapshot_id", 1), ("from_symbol", 1), ("to_symbol", 1), ("id", 1)])
+        db.sot_regions.create_index("snapshot_id")
+
         # Knowledge hypotheses collection
         db.hypotheses.create_index([("repository", pymongo.ASCENDING), ("provenance.verified", pymongo.ASCENDING)])
     except Exception as exc:

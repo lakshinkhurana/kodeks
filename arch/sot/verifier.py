@@ -152,3 +152,8 @@ def record_candidate_hypothesis(
     )
     store.save_hypothesis(hypothesis)
     return hypothesis
+
+
+def retrieve_context(*args, **kwargs):
+    from arch.sot.retrieval import retrieve_context as retrieve
+    return retrieve(*args, **kwargs)
