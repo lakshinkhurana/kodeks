@@ -46,14 +46,17 @@ async def lifespan(app: FastAPI):
         logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
     evaluation_durable = None
     try:
-        app.state.review_evaluation = ReviewEvaluation.configured(durable)
-        if app.state.review_evaluation:
+        if os.getenv("KODEKS_EVAL_CONFIG", "").strip():
+            if durable is None:
+                raise RuntimeError("The paired evaluation requires the durable review database")
             evaluation_durable = await to_thread.run_sync(
                 lambda: MongoReviewQueue(uri, collection_name="review_evaluation_jobs")
             )
+        app.state.review_evaluation = ReviewEvaluation.configured(evaluation_durable)
     except (RuntimeError, PyMongoError, EvaluationBudgetDenied, CheckpointUnavailable):
-        if durable is not None:
-            await to_thread.run_sync(durable.close)
+        for queue in (evaluation_durable, durable):
+            if queue is not None:
+                await to_thread.run_sync(queue.close)
         raise
     app.state.review_queue = ReviewQueue(durable)
     app.state.evaluation_queue = (
