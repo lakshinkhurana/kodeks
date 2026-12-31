@@ -250,6 +250,32 @@ class SourceOfTruthStore:
         docs = collection.find(query, {**dict.fromkeys(_SYM_FIELDS, 1), "_id": 0}).sort("id", 1)
         return [_doc_to_symbol(doc) for doc in docs]
 
+    def resolve_symbol_ids(
+        self, repository: str, symbol_ids: list[str], *, snapshot: Snapshot,
+    ) -> dict[str, SymbolFact]:
+        """Resolve exact IDs and unique aliases in the pinned snapshot.
+
+        Canonical IDs win over aliases. The alias query uses the compound
+        (snapshot_id, aliases) multikey index for staged snapshots.
+        """
+        if not symbol_ids:
+            return {}
+        collection, scope = self._fact_scope(repository, "symbols", snapshot)
+        if snapshot.generation is None:
+            scope["provenance.commit_sha"] = {"$in": [snapshot.commit_sha, "HEAD"]}
+        requested = set(symbol_ids)
+        projection = {**dict.fromkeys(_SYM_FIELDS, 1), "_id": 0}
+        canonical = {doc["id"]: _doc_to_symbol(doc) for doc in
+                     collection.find({**scope, "id": {"$in": sorted(requested)}}, projection)}
+        unresolved = requested - canonical.keys()
+        aliases = {}
+        for doc in collection.find({**scope, "aliases": {"$in": sorted(unresolved)}}, projection):
+            fact = _doc_to_symbol(doc)
+            for alias in unresolved.intersection(fact.aliases):
+                aliases.setdefault(alias, {})[fact.id] = fact
+        return {**{alias: next(iter(matches.values())) for alias, matches in aliases.items()
+                   if len(matches) == 1}, **canonical}
+
     def get_symbol(self, repository: str, symbol_id: str) -> SymbolFact | None:
         return next(iter(self.get_symbols(repository, symbol_ids=[symbol_id])), None)
 

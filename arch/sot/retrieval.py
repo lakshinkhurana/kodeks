@@ -172,12 +172,24 @@ def retrieve_context(
 
     groups=sorted(set(changes.downstream),key=lambda x:(x[1]=="changed_guard",x))
     lookup=list(dict.fromkeys(target for targets,_,_,_ in groups for target in targets))[:limits.visited]
-    facts={s.id:s for s in store.get_symbols(repository,symbol_ids=lookup,snapshot=snapshot)} if lookup else {}
-    for targets,reason,seed,method in groups:
-        for target in targets:
-            if target in facts and (not method or facts[target].class_name):
-                offer(target,reason,1,seed,104 if reason!="changed_guard" else 88)
-                break
+    resolved=store.resolve_symbol_ids(repository,lookup,snapshot=snapshot) if lookup else {}
+    facts={fact.id:fact for fact in resolved.values()}
+    # Keep room for at least one upstream seed and caller when both directions
+    # have work. A single visit can still produce one downstream result.
+    downstream_cap=limits.visited
+    if changes.upstream and groups and limits.visited >= 2:
+        downstream_cap=min(limits.visited//2, max(0, limits.visited-2))
+
+    def offer_downstream(cap):
+        for targets,reason,seed,method in groups:
+            for target in targets:
+                fact=resolved.get(target)
+                if fact and (not method or fact.class_name):
+                    if fact.id in visited or len(visited)<cap:
+                        offer(fact.id,reason,1,seed,104 if reason!="changed_guard" else 88)
+                    break
+
+    offer_downstream(downstream_cap)
 
     frontier=[(identity,identity,kind,keys) for identity,(kind,keys) in sorted(changes.upstream.items())][:limits.visited]
     for depth in range(1,limits.depth+1):
@@ -185,6 +197,10 @@ def retrieve_context(
             break
         by_target={}
         for target,seed,kind,keys in frontier:
+            # Do not fill the last available visit with another seed when
+            # a seed is already queued; its callers need that visit.
+            if by_target and target not in visited and len(visited)>=limits.visited-1:
+                break
             if (target,seed) not in traversed and len(traversed)<limits.visited and visit(target):
                 traversed.add((target,seed))
                 by_target.setdefault(target,[]).append((seed,kind,keys))
@@ -204,6 +220,8 @@ def retrieve_context(
                 } and edge.call_site.get("usage")=="return":
                     next_frontier.append((caller,seed,"propagated_return",frozenset()))
         frontier=sorted(set(next_frontier))[:limits.visited]
+
+    offer_downstream(limits.visited)
 
     # Follow calls that forward another function's return, rather than all descendant edges.
     frontier={item.symbol_id:item for item in candidates.values() if item.reason=="added_or_modified_call"}

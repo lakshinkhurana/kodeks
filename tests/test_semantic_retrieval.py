@@ -96,6 +96,51 @@ class RetrievalTests(unittest.TestCase):
         self.assertLessEqual(len(bounded.text.encode()),500)
         self.assertFalse(self.retrieve("service.py",old,new,limits=RetrievalLimits(tokens=20)).text)
 
+    def test_alias_resolution_is_exact_unique_and_revision_scoped(self):
+        from arch.sot.changes import ChangeSet
+        self.index({"service.py": "def run():\n    return 1\ndef other():\n    return 2\n"})
+        snapshot=self.store.get_snapshot(self.repo,"base",repo_id=19)
+        collection=self.store.db.sot_symbols
+        collection.update_one({"snapshot_id":snapshot.generation,"id":"service.run"},
+                              {"$set":{"aliases":["public.run","shared.run"]}})
+        collection.update_one({"snapshot_id":snapshot.generation,"id":"service.other"},
+                              {"$set":{"aliases":["shared.run"]}})
+        found=self.store.resolve_symbol_ids(self.repo,["public.run","shared.run","service.run","run"],snapshot=snapshot)
+        self.assertEqual({key:fact.id for key,fact in found.items()},
+                         {"public.run":"service.run","service.run":"service.run"})
+        changes=ChangeSet(downstream=[(("public.run",),"added_or_modified_call","client.call",False)])
+        with patch("arch.sot.retrieval.analyze_changes",return_value=changes):
+            result=retrieve_context(self.repo,["client.py"],self.store,"base",repo_id=19)
+        self.assertEqual(self.ids(result),["service.run"])
+        self.index({"service.py":"def run():\n    return 3\n"},revision="next")
+        next_snapshot=self.store.get_snapshot(self.repo,"next",repo_id=19)
+        self.assertEqual(self.store.resolve_symbol_ids(self.repo,["public.run"],snapshot=next_snapshot),{})
+
+    def test_downstream_budget_reserves_upstream_with_cycle(self):
+        from arch.sot.changes import ChangeSet
+        self.index({"service.py":"def changed(x):\n    return x\ndef a():\n    return 1\ndef b():\n    return 2\ndef c():\n    return 3\n",
+                    "client.py":"from service import changed\ndef caller():\n    return changed(1) or caller()\n"})
+        changes=ChangeSet(definitions={"service.changed"},
+            upstream={"service.changed":("signature",frozenset())},
+            downstream=[((f"service.{name}",),"added_or_modified_call","service.changed",False)
+                        for name in ("a","b","c")])
+        limits=RetrievalLimits(depth=2,visited=3,symbols=8,tokens=2400,per_seed=4)
+        with patch("arch.sot.retrieval.analyze_changes",return_value=changes):
+            first=retrieve_context(self.repo,["service.py"],self.store,"base",limits=limits)
+            again=retrieve_context(self.repo,["service.py"],self.store,"base",limits=limits)
+        self.assertEqual(first,again)
+        self.assertIn("client.caller",self.ids(first))
+        self.assertIn("service.a",self.ids(first))
+        self.assertLessEqual(first.visited,3)
+        with patch("arch.sot.retrieval.analyze_changes",return_value=changes):
+            tiny=retrieve_context(self.repo,["service.py"],self.store,"base",
+                                  limits=RetrievalLimits(visited=2))
+            single=retrieve_context(self.repo,["service.py"],self.store,"base",
+                                    limits=RetrievalLimits(visited=1))
+        self.assertEqual(self.ids(tiny),["client.caller"])
+        self.assertLessEqual(tiny.visited,2)
+        self.assertLessEqual(single.visited,1)
+
     def test_revision_pin_and_repository_identity(self):
         old="def values():\n    return 2\n"
         new=old.replace("2","3")
