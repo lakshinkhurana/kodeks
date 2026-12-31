@@ -3,14 +3,20 @@ from __future__ import annotations
 
 from collections import defaultdict
 import logging
+import os
 from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
 from typing import Any, Callable
 
 from arch.graph import (
-    build_global_graph,
-    get_python_files,
     analyze_file,
+    build_global_graph,
     build_registry,
+    get_python_files,
+    resolve_aliases,
 )
 from arch.sot.models import (
     DependencyEdge,
@@ -54,7 +60,7 @@ def index_repository(
 ) -> dict[str, Any]:
     """Indexes AST facts, call edges, and dependency regions into the Source of Truth."""
     root = Path(root_dir).resolve()
-    target_store = store or get_default_store(repository)
+    target_store = store if store is not None else get_default_store(repository)
     commit_sha = _resolve_commit_sha(root, commit_sha)
     if activate and _write_epoch is None:
         _write_epoch = target_store.begin_activation(repository)
@@ -92,8 +98,13 @@ def index_repository(
             )
             symbol_facts.append(fact)
 
-    # Build call graph edges
-    raw_edges = build_global_graph(raw_functions, build_registry(raw_functions, modules=modules))
+    # Populate static aliases and build call graph edges
+    registry = build_registry(raw_functions, modules=modules)
+    aliases_by_id = resolve_aliases(raw_functions, registry)
+    for fact in symbol_facts:
+        fact.aliases = aliases_by_id.get(fact.id, [])
+
+    raw_edges = build_global_graph(raw_functions, registry)
     relative_paths = {f["id"]: f["rel_file"] for f in raw_functions}
     edges: list[DependencyEdge] = []
     callers_by_callee: dict[str, set[str]] = defaultdict(set)
@@ -101,17 +112,33 @@ def index_repository(
     for e in raw_edges:
         edge_id = f"{repository}:edge:{e['from']}->{e['to']}:{e['line']}:{e['column']}"
         callers_by_callee[e["to"]].add(e["from"])
+        call_site = {
+            "file": relative_paths[e["from"]],
+            "expression": e["call"],
+            **{
+                key: e[key]
+                for key in (
+                    "line",
+                    "column",
+                    "keywords",
+                    "positional_count",
+                    "starred",
+                    "result_keys",
+                    "usage",
+                    "awaited",
+                    "confidence",
+                )
+            },
+        }
+        if "delivery" in e:
+            call_site["delivery"] = e["delivery"]
         edges.append(
             DependencyEdge(
                 id=edge_id,
                 repository=repository,
                 from_symbol=e["from"],
                 to_symbol=e["to"],
-                call_site={
-                    "file": relative_paths[e["from"]], "expression": e["call"],
-                    **{key: e[key] for key in ("line", "column", "keywords", "positional_count", "starred",
-                                               "result_keys", "usage", "awaited", "confidence")},
-                },
+                call_site=call_site,
                 commit_sha=commit_sha,
             )
         )
@@ -177,48 +204,157 @@ MAX_ARCHIVE_MEMBERS = 10_000
 MAX_PYTHON_BYTES = 4 * 1024 * 1024
 
 
-def index_local_repository_commit(root_dir,repository,commit_sha,store,repo_id=None,*,
-                                  activate=True,activation_allowed=None):
-    """Index tracked Python source from the commit object, never the working files."""
-    import re
-    import subprocess
-    import tarfile
-    import tempfile
+class _BoundedReader:
+    """Stream wrapper enforcing an upper bound on expanded archive bytes read."""
 
-    if not re.fullmatch(r"[0-9a-fA-F]{40}",commit_sha):
+    def __init__(self, source: Any, max_bytes: int):
+        self.source = source
+        self.remaining = max_bytes
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        limit = max(0, self.remaining) + 1
+        to_read = limit if size is None or size < 0 else min(size, limit)
+        data = self.source.read(to_read)
+        if len(data) > self.remaining:
+            raise ValueError("Archive exceeds expanded limit")
+        self.remaining -= len(data)
+        return data
+
+
+def _extract_tar_member(archive: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> None:
+    """Extract a regular-file tar member in 64KB chunks and reject truncated streams."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source = archive.extractfile(member)
+    if source is None:
+        raise ValueError("Invalid archive member")
+    with source, target.open("wb") as dest:
+        remaining = member.size
+        while remaining > 0:
+            chunk = source.read(min(65536, remaining))
+            if not chunk:
+                raise ValueError("Truncated archive member")
+            dest.write(chunk)
+            remaining -= len(chunk)
+        if remaining != 0:
+            raise ValueError("Truncated archive member")
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Strip inherited GIT_* overrides so repository provenance comes solely from cwd."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def index_local_repository_commit(
+    root_dir: str | Path,
+    repository: str,
+    commit_sha: str,
+    store: SourceOfTruthStore | None = None,
+    repo_id: int | None = None,
+    *,
+    activate: bool = True,
+    activation_allowed: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Index tracked Python source from the commit object, never the working files."""
+    repo_root_raw = os.fspath(root_dir)
+    if not repo_root_raw:
+        raise ValueError("Repository root directory is required")
+    repo_root = Path(repo_root_raw)
+    if not repo_root.is_dir():
+        raise ValueError("Repository root must be an existing directory")
+    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
         raise ValueError("A local commit SHA is required")
-    epoch=store.begin_activation(repository) if activate else None
+
+    git_env = _sanitized_git_env()
+    try:
+        verify = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{commit_sha}^{{commit}}"],
+            cwd=repo_root,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Unable to verify local commit") from exc
+    if verify.returncode != 0 or verify.stdout.strip().lower() != commit_sha.lower():
+        raise ValueError("A local commit SHA is required")
+
+    target_store = store if store is not None else get_default_store(repository)
+    epoch = target_store.begin_activation(repository) if activate else None
     with tempfile.TemporaryDirectory(prefix="sot-tree-") as temporary:
-        root=Path(temporary)
-        with subprocess.Popen(["git","archive","--format=tar",commit_sha],cwd=root_dir,
-                              stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
+        root = Path(temporary)
+        root_resolved = root.resolve()
+        with subprocess.Popen(
+            ["git", "archive", "--format=tar", commit_sha],
+            cwd=repo_root,
+            env=git_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
             try:
-                with tarfile.open(fileobj=process.stdout,mode="r|") as archive:
-                    size=0
-                    for count,member in enumerate(archive,1):
-                        if count>MAX_ARCHIVE_MEMBERS:
-                            raise ValueError("Commit tree exceeds member limit")
-                        path=Path(member.name)
-                        if not member.isfile() or path.suffix!=".py":
-                            continue
-                        if path.is_absolute() or ".." in path.parts or member.size<0:
-                            raise ValueError("Invalid commit member")
-                        size+=member.size
-                        if size>MAX_PYTHON_BYTES:
-                            raise ValueError("Commit exceeds Python indexing budget")
-                        target=root/path
-                        target.parent.mkdir(parents=True,exist_ok=True)
-                        with archive.extractfile(member) as source:
-                            if source is None:
-                                raise ValueError("Missing commit member")
-                            target.write_bytes(source.read())
-                if process.wait()!=0:
+                if process.stdout is None:
+                    raise ValueError("Unable to read commit archive")
+                try:
+                    with tarfile.open(
+                        fileobj=_BoundedReader(process.stdout, MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES),
+                        mode="r|",
+                    ) as archive:
+                        total = 0
+                        python_bytes = 0
+                        for count, member in enumerate(archive, 1):
+                            if count > MAX_ARCHIVE_MEMBERS:
+                                raise ValueError("Commit tree exceeds member limit")
+                            if not member.isfile():
+                                continue
+                            path = Path(member.name)
+                            if (
+                                path.is_absolute()
+                                or not path.parts
+                                or ".." in path.parts
+                                or "\\" in member.name
+                                or "\x00" in member.name
+                                or member.size < 0
+                            ):
+                                raise ValueError("Invalid commit member")
+                            total += member.size
+                            if total > MAX_EXTRACTED_BYTES:
+                                raise ValueError("Archive exceeds extraction limit")
+                            if path.suffix != ".py":
+                                continue
+                            python_bytes += member.size
+                            if python_bytes > MAX_PYTHON_BYTES:
+                                raise ValueError("Commit exceeds Python indexing budget")
+                            target = root / path
+                            target_resolved = target.resolve()
+                            if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
+                                raise ValueError("Invalid commit member")
+                            _extract_tar_member(archive, member, target)
+                except tarfile.TarError as exc:
+                    raise ValueError("Invalid or truncated commit archive") from exc
+                try:
+                    returncode = process.wait(timeout=30)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError("Timed out archiving the commit") from exc
+                if returncode != 0:
                     raise ValueError("Unable to archive the commit")
             except BaseException:
                 process.kill()
                 raise
-        return index_repository(root,repository,commit_sha,store,repo_id,
-                                activate=activate,activation_allowed=activation_allowed,_write_epoch=epoch)
+        return index_repository(
+            root,
+            repository,
+            commit_sha,
+            target_store,
+            repo_id,
+            activate=activate,
+            activation_allowed=activation_allowed,
+            _write_epoch=epoch,
+        )
 
 
 def index_remote_repository_tarball(
@@ -234,12 +370,10 @@ def index_remote_repository_tarball(
 ) -> dict[str, Any]:
     """Downloads remote repository tarball to ephemeral tempdir, indexes SOT, and cleans up."""
     import gzip
-    import tarfile
-    import tempfile
     import httpx
 
     repository = f"{owner}/{repo}"
-    target_store = store or get_default_store(repository)
+    target_store = store if store is not None else get_default_store(repository)
     write_epoch = target_store.begin_activation(repository) if activate else None
     url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
     headers = {
@@ -263,20 +397,11 @@ def index_remote_repository_tarball(
                     archive.write(chunk)
             archive.seek(0)
 
-            class BoundedReader:
-                def __init__(self, source):
-                    self.source = source
-                    self.remaining = MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES
-
-                def read(self, size):
-                    if size < 0 or size > self.remaining:
-                        raise ValueError("Archive exceeds expanded limit")
-                    data = self.source.read(size)
-                    self.remaining -= len(data)
-                    return data
-
             root = None
-            with gzip.GzipFile(fileobj=archive) as expanded, tarfile.open(fileobj=BoundedReader(expanded), mode="r|") as tar:
+            with gzip.GzipFile(fileobj=archive) as expanded, tarfile.open(
+                fileobj=_BoundedReader(expanded, MAX_EXTRACTED_BYTES + MAX_ARCHIVE_BYTES),
+                mode="r|",
+            ) as tar:
                 total = 0
                 python_bytes = 0
                 for count, member in enumerate(tar, 1):
@@ -299,18 +424,7 @@ def index_remote_repository_tarball(
                     if member.isdir():
                         target.mkdir(parents=True, exist_ok=True)
                     else:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        source = tar.extractfile(member)
-                        if source is None:
-                            raise ValueError("Invalid archive member")
-                        with source, target.open("wb") as dest:
-                            remaining = member.size
-                            while remaining:
-                                chunk = source.read(min(65536, remaining))
-                                if not chunk:
-                                    raise ValueError("Truncated archive member")
-                                dest.write(chunk)
-                                remaining -= len(chunk)
+                        _extract_tar_member(tar, member, target)
 
         if not root:
             raise ValueError("Archive is empty")

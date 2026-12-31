@@ -1,6 +1,6 @@
 """Generate a project-local Python function call graph with optional LLM docstrings."""
 from __future__ import annotations
-import argparse, ast, hashlib, io, json, logging, os, time
+import argparse, ast, hashlib, io, json, logging, os, posixpath, time
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
@@ -25,9 +25,38 @@ def _module(path: Path, root: Path) -> str:
     if parts[-1:] == ["__init__"]: parts.pop()
     return ".".join(parts) or "__init__"
 
+def _has_symlink_component(path: Path, base: Path) -> bool:
+    cur = base
+    for part in path.relative_to(base).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def get_python_files(root_dir: str | Path) -> list[str]:
     root = Path(root_dir)
-    return sorted(str(p) for p in root.rglob("*.py") if not any(x in EXCLUDED for x in p.parts))
+    root_resolved = root.resolve()
+    files: list[str] = []
+    for p in root.rglob("*.py"):
+        if p.is_symlink():
+            continue
+        try:
+            rel_parts = p.relative_to(root).parts
+        except ValueError:
+            continue
+        if any(x in EXCLUDED for x in rel_parts):
+            continue
+        if _has_symlink_component(p, root) or not p.is_file():
+            continue
+        try:
+            resolved = p.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(root_resolved):
+            continue
+        files.append(str(p))
+    return sorted(files)
 
 def _name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Name): return node.id
@@ -151,18 +180,109 @@ def _read_names(node):
     return sorted(names.names)
 
 
+def _outer_reads(node: ast.AST) -> set[str]:
+    reads: set[str] = set()
+
+    def visit(cur: ast.AST, shadowed: frozenset[str]) -> None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(cur, ast.Lambda):
+            visit(cur.body, shadowed | {a.arg for a in _arguments(cur)})
+            return
+        if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            bound = shadowed
+            for gen in cur.generators:
+                visit(gen.iter, bound)
+                targets = {
+                    t.id for t in ast.walk(gen.target)
+                    if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)
+                }
+                bound = bound | targets
+                for cond in gen.ifs:
+                    visit(cond, bound)
+            if isinstance(cur, ast.DictComp):
+                visit(cur.key, bound)
+                visit(cur.value, bound)
+            else:
+                visit(cur.elt, bound)
+            return
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+            if cur.id not in shadowed:
+                reads.add(cur.id)
+            return
+        for child in ast.iter_child_nodes(cur):
+            visit(child, shadowed)
+
+    visit(node, frozenset())
+    return reads
+
+
+def _target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    stack = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            names.add(cur.id)
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(cur.elts)
+        elif isinstance(cur, (ast.Subscript, ast.Attribute)):
+            root = cur.value
+            while isinstance(root, (ast.Subscript, ast.Attribute)):
+                root = root.value
+            if isinstance(root, ast.Name):
+                names.add(root.id)
+    return names
+
+
 class _ResultUses(_Locals):
-    def __init__(self):
+    def __init__(self, params=()):
         super().__init__()
+        self.params = frozenset(params)
         self.writes = {}
         self.reads = {}
         self.returned = set()
         self.assignments = {}
         self.return_sites = []
+        self.returns = []
+        self.direct_copies = {}
+        self.deps = {}
 
     def visit_Name(self,node):
         if isinstance(node.ctx,(ast.Store,ast.Del)):
             self.writes[node.id] = self.writes.get(node.id,0)+1
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            if bound and bound != "*":
+                self.writes[bound] = self.writes.get(bound, 0) + 1
+
+    visit_ImportFrom = visit_Import
+
+    def visit_FunctionDef(self, node):
+        self.writes[node.name] = self.writes.get(node.name, 0) + 1
+
+    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+
+    def visit_ExceptHandler(self, node):
+        if node.name:
+            self.writes[node.name] = self.writes.get(node.name, 0) + 1
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node):
+        if node.name:
+            self.writes[node.name] = self.writes.get(node.name, 0) + 1
+        self.generic_visit(node)
+
+    visit_MatchStar = visit_MatchAs
+
+    def visit_MatchMapping(self, node):
+        if node.rest:
+            self.writes[node.rest] = self.writes.get(node.rest, 0) + 1
+        self.generic_visit(node)
 
     def visit_Subscript(self,node):
         if (isinstance(node.ctx,ast.Load) and isinstance(node.value,ast.Name)
@@ -170,22 +290,66 @@ class _ResultUses(_Locals):
             self.reads.setdefault(node.value.id,[]).append((node.lineno,node.slice.value))
         self.generic_visit(node)
 
-    def _record_assignment(self,targets,value,line):
+    def _record_assignment(self,targets,value,line,col):
         if value is not None:
             reads = _read_names(value)
+            outer_reads = _outer_reads(value)
             for target in targets:
+                for name in _target_names(target):
+                    self.deps.setdefault(name, set()).update(outer_reads)
                 if isinstance(target,ast.Name):
                     self.assignments[target.id] = (line,reads)
+                    if isinstance(value, ast.Name):
+                        self.direct_copies[target.id] = ((line, col), value.id)
 
     def visit_Assign(self,node):
-        self._record_assignment(node.targets,node.value,node.lineno)
+        self._record_assignment(node.targets,node.value,node.lineno,node.col_offset)
         self.generic_visit(node)
 
     def visit_AnnAssign(self,node):
-        self._record_assignment([node.target],node.value,node.lineno)
+        self._record_assignment([node.target],node.value,node.lineno,node.col_offset)
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node):
+        self.deps.setdefault(node.target.id, set()).update(_outer_reads(node.value))
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node):
+        reads = _outer_reads(node.value)
+        for name in _target_names(node.target):
+            self.deps.setdefault(name, set()).update(reads)
+        self.generic_visit(node)
+
+    def visit_For(self, node):
+        iter_reads = _outer_reads(node.iter)
+        for name in _target_names(node.target):
+            self.deps.setdefault(name, set()).update(iter_reads)
+        self.generic_visit(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_With(self, node):
+        for item in node.items:
+            if item.optional_vars is not None:
+                ctx_reads = _outer_reads(item.context_expr)
+                for name in _target_names(item.optional_vars):
+                    self.deps.setdefault(name, set()).update(ctx_reads)
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With
+
+    def visit_Match(self, node):
+        subj_reads = _outer_reads(node.subject)
+        for case in node.cases:
+            for pat in ast.walk(case.pattern):
+                if isinstance(pat, (ast.MatchAs, ast.MatchStar)) and pat.name:
+                    self.deps.setdefault(pat.name, set()).update(subj_reads)
+                elif isinstance(pat, ast.MatchMapping) and pat.rest:
+                    self.deps.setdefault(pat.rest, set()).update(subj_reads)
         self.generic_visit(node)
 
     def visit_Return(self,node):
+        self.returns.append(((node.lineno, node.col_offset), node, _outer_reads(node.value) if node.value else set()))
         if node.value:
             self.return_sites.extend((name,node.lineno,0) for name in _read_names(node.value))
             self.visit(node.value)
@@ -202,6 +366,55 @@ class _ResultUses(_Locals):
                 continue
             self.returned.add(name)
             todo.extend((dependency,assigned,depth+1) for dependency in reversed(reads))
+
+    def is_forwarded(self, assign_stmt, roots):
+        root_pos = (assign_stmt.lineno, assign_stmt.col_offset)
+        chain = {
+            name: root_pos
+            for name in roots
+            if self.writes.get(name) == 1 and name not in self.params and name not in self.external
+        }
+        if not chain:
+            return False
+        changed = True
+        while changed:
+            changed = False
+            for dst, (dst_pos, src) in self.direct_copies.items():
+                if (
+                    dst not in chain
+                    and src in chain
+                    and dst_pos > chain[src]
+                    and self.writes.get(dst) == 1
+                    and dst not in self.params
+                    and dst not in self.external
+                ):
+                    chain[dst] = dst_pos
+                    changed = True
+
+        derived: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            tracked = set(chain) | derived
+            for name, read_set in self.deps.items():
+                if name not in chain and name not in derived and read_set.intersection(tracked):
+                    derived.add(name)
+                    changed = True
+
+        tracked = set(chain) | derived
+        direct_hit = False
+        for ret_pos, ret_node, ret_reads in self.returns:
+            if ret_node.value is None or not ret_reads.intersection(tracked):
+                continue
+            if (
+                isinstance(ret_node.value, ast.Name)
+                and ret_node.value.id in chain
+                and ret_pos > chain[ret_node.value.id]
+            ):
+                direct_hit = True
+            else:
+                return False
+        return direct_hit
 
 
 def _lookup(node, bindings, attributes):
@@ -253,14 +466,85 @@ def _annotation(node, bindings, attributes):
     return _Binding(resolved.target,"instance") if resolved and resolved.kind == "name" else None
 
 
-def _value(node, bindings, attributes):
+_FACTORY_IGNORED_PACKAGES = {"builtins", "typing", "collections"}
+
+
+def _is_valid_factory_target(target, non_classes=None):
+    if not target:
+        return False
+    if target.split(".", 1)[0] in _FACTORY_IGNORED_PACKAGES:
+        return False
+    if non_classes and target in non_classes:
+        return False
+    return True
+
+
+def _is_generator(node):
+    stack = list(node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _irrefutable_case(case):
+    if case.guard is not None:
+        return False
+    pattern = case.pattern
+    while isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
+        pattern = pattern.pattern
+    return isinstance(pattern, ast.MatchAs) and pattern.pattern is None
+
+
+def _stmt_always_returns(stmt):
+    if isinstance(stmt, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.If):
+        return bool(stmt.orelse) and _always_returns(stmt.body) and _always_returns(stmt.orelse)
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        if stmt.finalbody and _always_returns(stmt.finalbody):
+            return True
+        body_or_else = _always_returns(stmt.body) or (bool(stmt.orelse) and _always_returns(stmt.orelse))
+        return body_or_else and all(_always_returns(h.body) for h in stmt.handlers)
+    if isinstance(stmt, ast.Match):
+        return (
+            bool(stmt.cases)
+            and any(_irrefutable_case(c) for c in stmt.cases)
+            and all(_always_returns(c.body) for c in stmt.cases)
+        )
+    return False
+
+
+def _always_returns(stmts):
+    return any(_stmt_always_returns(stmt) for stmt in stmts)
+
+
+def _value(node, bindings, attributes, *, factories=None, non_classes=None):
     if isinstance(node,ast.Call):
         if (binding := _lookup(node.func,bindings,attributes)) and binding.kind == "name":
+            if factories and binding.target in factories:
+                factory_target, is_async = factories[binding.target]
+                return None if is_async else _Binding(factory_target,"instance")
+            if non_classes and binding.target in non_classes:
+                return None
             return _Binding(binding.target,"instance")
+        return None
+    if isinstance(node,ast.Await):
+        inner = node.value
+        if isinstance(inner,ast.Call) and (binding := _lookup(inner.func,bindings,attributes)) and binding.kind == "name":
+            if factories and binding.target in factories:
+                factory_target, is_async = factories[binding.target]
+                return _Binding(factory_target,"instance") if is_async else None
+        return None
     if isinstance(node,ast.BoolOp) and isinstance(node.op,ast.Or):
-        values = [_value(item,bindings,attributes) for item in node.values]
+        values = [_value(item,bindings,attributes,factories=factories,non_classes=non_classes) for item in node.values]
         if values and values[0] and all(value == values[0] for value in values):
             return values[0]
+        return None
     return _lookup(node,bindings,attributes)
 
 
@@ -286,11 +570,64 @@ class _Collector(ast.NodeVisitor):
         self.current = None
         self.result_uses = None
         self.class_id = None
+        self._return_values = None
         self.bindings = {}
+        self.def_counts, self.non_class_defs = self._scan_defs(tree)
+        self.duplicate_ids = {identity for identity, count in self.def_counts.items() if count > 1}
+        self.factories = {}
         self.global_bindings = self._globals(tree.body)
+        self._prescan_factories(tree.body)
+        if self.factories:
+            self.global_bindings = self._globals(tree.body)
         self.exports = {f"{self.module}.{name}":binding.target for name,binding in self.global_bindings.items()
                         if binding and binding.kind=="name" and binding.target!=f"{self.module}.{name}"}
         self.visit(tree)
+
+    def _scan_defs(self, tree):
+        counts = {}
+        non_classes = set()
+        scope = []
+
+        def scan(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                identity = ".".join((self.module, *scope, node.name))
+                counts[identity] = counts.get(identity, 0) + 1
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    non_classes.add(identity)
+                scope.append(node.name)
+                for child in node.body:
+                    scan(child)
+                scope.pop()
+                return
+            if isinstance(node, ast.Lambda):
+                return
+            for child in ast.iter_child_nodes(node):
+                scan(child)
+
+        scan(tree)
+        return counts, non_classes
+
+    def _annotated_factory_target(self, node, bindings):
+        if node.returns is None:
+            return None
+        ann = _annotation(node.returns, bindings, self.attributes)
+        if ann and ann.kind == "instance" and _is_valid_factory_target(ann.target, self.non_class_defs):
+            return ann.target
+        return None
+
+    def _prescan_factories(self, statements):
+        for stmt in statements:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            identity = f"{self.module}.{stmt.name}"
+            if (
+                identity in self.duplicate_ids
+                or _is_generator(stmt)
+                or self.global_bindings.get(stmt.name) != _Binding(identity)
+            ):
+                continue
+            if target := self._annotated_factory_target(stmt, self.global_bindings):
+                self.factories[identity] = (target, isinstance(stmt, ast.AsyncFunctionDef))
 
     def _globals(self, statements):
         bindings = {}
@@ -302,7 +639,7 @@ class _Collector(ast.NodeVisitor):
             elif isinstance(stmt,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
                 bindings[stmt.name] = _Binding(f"{self.module}.{stmt.name}")
             elif isinstance(stmt,ast.Assign) and all(isinstance(t,ast.Name) for t in stmt.targets):
-                value = _value(stmt.value,bindings,self.attributes)
+                value = _value(stmt.value,bindings,self.attributes,factories=self.factories,non_classes=self.non_class_defs)
                 bindings.update({target.id:value for target in stmt.targets})
             else:
                 names = _Locals()
@@ -329,9 +666,18 @@ class _Collector(ast.NodeVisitor):
             for child in target.elts:
                 self._assign(child,None)
 
+    def _eval_value(self, node, bindings=None):
+        return _value(
+            node,
+            self.bindings if bindings is None else bindings,
+            self.attributes,
+            factories=self.factories,
+            non_classes=self.non_class_defs,
+        )
+
     def visit_Assign(self,node):
         self.visit(node.value)
-        value = _value(node.value,self.bindings,self.attributes)
+        value = self._eval_value(node.value)
         for target in node.targets:
             self._assign(target,value)
 
@@ -339,11 +685,11 @@ class _Collector(ast.NodeVisitor):
         if node.value:
             self.visit(node.value)
             self._assign(node.target,_annotation(node.annotation,self.bindings,self.attributes)
-                         or _value(node.value,self.bindings,self.attributes))
+                         or self._eval_value(node.value))
 
     def visit_NamedExpr(self,node):
         self.visit(node.value)
-        self._assign(node.target,_value(node.value,self.bindings,self.attributes))
+        self._assign(node.target,self._eval_value(node.value))
 
     def visit_AugAssign(self,node):
         self.visit(node.value)
@@ -373,7 +719,7 @@ class _Collector(ast.NodeVisitor):
                             if isinstance(target,ast.Attribute) and isinstance(target.value,ast.Name) and target.value.id==receiver:
                                 value = (_annotation(assignment.annotation,locals_,self.attributes)
                                          if isinstance(assignment,ast.AnnAssign) else None)
-                                attrs[target.attr] = value or _value(assignment.value,locals_,self.attributes)
+                                attrs[target.attr] = value or self._eval_value(assignment.value, locals_)
         self.attributes[identity] = {key:value for key,value in attrs.items() if value}
 
     def visit_ClassDef(self,node):
@@ -411,7 +757,7 @@ class _Collector(ast.NodeVisitor):
             "calls":[],"call_sites":[],"class_name":self.scope[-1] if class_id else None,
         }
         self.bindings[node.name] = _Binding(identity)
-        old_bindings,old_current,old_uses = self.bindings,self.current,self.result_uses
+        old_bindings,old_current,old_uses,old_returns = self.bindings,self.current,self.result_uses,self._return_values
         outer = self.global_bindings if old_current is None or class_id else old_bindings
         local_names = _Locals()
         for stmt in node.body:
@@ -424,18 +770,51 @@ class _Collector(ast.NodeVisitor):
             self.bindings[positional[0].arg] = _Binding(class_id,"instance")
         self.scope.append(node.name)
         self.current,self.class_id = function,None
-        self.result_uses = _ResultUses()
+        self._return_values = []
+        self.result_uses = _ResultUses(arg.arg for arg in args)
         for stmt in node.body:
             self.result_uses.visit(stmt)
         self.result_uses.trace_returns()
         for stmt in node.body:
             self.visit(stmt)
+        if (
+            identity not in self.duplicate_ids
+            and not _is_generator(node)
+            and (class_id is None or "staticmethod" in function["decorators"])
+        ):
+            proven_target = None
+            if node.returns is not None:
+                proven_target = self._annotated_factory_target(node, outer)
+            elif _always_returns(node.body) and self._return_values:
+                first = self._return_values[0]
+                if (
+                    first is not None
+                    and first.kind == "instance"
+                    and all(val == first for val in self._return_values)
+                    and _is_valid_factory_target(first.target, self.non_class_defs)
+                ):
+                    proven_target = first.target
+            if proven_target:
+                function["_factory_return"] = proven_target
+                self.factories[identity] = (proven_target, function["is_async"])
         self.scope.pop()
-        self.current,self.class_id,self.bindings,self.result_uses = old_current,class_id,old_bindings,old_uses
+        self.current,self.class_id,self.bindings,self.result_uses,self._return_values = (
+            old_current,class_id,old_bindings,old_uses,old_returns
+        )
         self.functions.append(function)
         self.definitions[identity] = node
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Return(self,node):
+        if self.current is not None and self._return_values is not None:
+            if node.value is None:
+                self._return_values.append(None)
+            else:
+                self.visit(node.value)
+                self._return_values.append(self._eval_value(node.value))
+        elif node.value is not None:
+            self.visit(node.value)
 
     def _branches(self,*blocks):
         outer = self.bindings
@@ -544,7 +923,11 @@ class _Collector(ast.NodeVisitor):
 
     def _target(self,func):
         if isinstance(func,ast.Attribute):
-            owner = _value(func.value,self.bindings,self.attributes) if isinstance(func.value,ast.Call) else _lookup(func.value,self.bindings,self.attributes)
+            owner = (
+                self._eval_value(func.value)
+                if isinstance(func.value,(ast.Call,ast.Await))
+                else _lookup(func.value,self.bindings,self.attributes)
+            )
             if owner and owner.kind=="instance":
                 return f"{owner.target}.{func.attr}",owner.target,False
             if isinstance(func.value,ast.Call):
@@ -556,18 +939,23 @@ class _Collector(ast.NodeVisitor):
         binding = _lookup(func,self.bindings,self.attributes)
         return (binding.target,None,False) if binding and binding.kind=="name" else (None,None,False)
 
-    def _usage(self,node):
-        parent = self.parents.get(node)
+    def _usage(self,call_node):
+        direct_parent = self.parents.get(call_node)
+        awaited = isinstance(direct_parent,ast.Await) and direct_parent.value is call_node
         keys = []
-        awaited = False
+        node,parent = call_node,direct_parent
         while parent is not None:
             if isinstance(parent,ast.Subscript) and parent.value is node and isinstance(parent.slice,ast.Constant) and isinstance(parent.slice.value,str):
                 keys.append(parent.slice.value)
-            if isinstance(parent,ast.Await) and parent.value is node:
-                awaited = True
             if isinstance(parent,ast.Return):
-                return "return",keys,awaited
+                forwarded = parent.value is call_node or (
+                    isinstance(parent.value,ast.Await) and parent.value.value is call_node
+                )
+                return "return",sorted(set(keys)),awaited,("forwarded" if forwarded else None)
             if isinstance(parent,ast.stmt):
+                direct_value = isinstance(parent,(ast.Expr,ast.Assign,ast.AnnAssign)) and (
+                    parent.value is call_node or (isinstance(parent.value,ast.Await) and parent.value.value is call_node)
+                )
                 if self.result_uses and isinstance(parent,(ast.Assign,ast.AnnAssign)) and parent.value is node:
                     targets = parent.targets if isinstance(parent,ast.Assign) else [parent.target]
                     names = [target.id for target in targets if isinstance(target,ast.Name)
@@ -575,15 +963,21 @@ class _Collector(ast.NodeVisitor):
                     for name in names:
                         keys.extend(key for line,key in self.result_uses.reads.get(name,[]) if line>parent.lineno)
                     if self.result_uses.returned.intersection(names):
-                        return "return",sorted(set(keys)),awaited
-                return ("effect" if isinstance(parent,ast.Expr) else "value"),sorted(set(keys)),awaited
+                        forwarded = (
+                            direct_value
+                            and all(isinstance(target,ast.Name) for target in targets)
+                            and self.result_uses.is_forwarded(parent,names)
+                        )
+                        return "return",sorted(set(keys)),awaited,("forwarded" if forwarded else None)
+                usage = "effect" if isinstance(parent,ast.Expr) and direct_value else "value"
+                return usage,sorted(set(keys)),awaited,None
             node,parent = parent,self.parents.get(parent)
-        return "value",keys,awaited
+        return "value",sorted(set(keys)),awaited,None
 
     def visit_Call(self,node):
         target,receiver,super_call = self._target(node.func)
         expression = ast.unparse(node.func)
-        usage,keys,awaited = self._usage(node)
+        usage,keys,awaited,delivery = self._usage(node)
         candidates = [target] if target else []
         if target and not receiver:
             candidates.append(f"{target}.__init__")
@@ -594,6 +988,8 @@ class _Collector(ast.NodeVisitor):
             "positional_count":len(node.args),"starred":any(isinstance(arg,ast.Starred) for arg in node.args)
             or any(item.arg is None for item in node.keywords),"result_keys":keys,"usage":usage,"awaited":awaited,
         }
+        if delivery:
+            site["delivery"] = delivery
         if self.current is None:
             self.module_calls.append(site)
         else:
@@ -602,14 +998,47 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _normalize_source_paths(path: str | Path, root: str | Path | None = None) -> tuple[Path, Path]:
+    raw_path = os.fspath(path)
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("Source path must not be empty")
+
+    if root is None:
+        if os.path.isabs(raw_path):
+            norm_path = Path(os.path.normpath(raw_path))
+            if norm_path == norm_path.parent:
+                raise ValueError(f"Invalid source path: {path}")
+            return norm_path, norm_path.parent
+        rel_str = posixpath.normpath(raw_path.replace("\\", "/"))
+        if rel_str in {"", "."} or rel_str == ".." or rel_str.startswith("../"):
+            raise ValueError(f"Source path escapes root: {path}")
+        return Path(rel_str), Path(".")
+
+    raw_root = os.fspath(root)
+    if not raw_root or "\x00" in raw_root:
+        raise ValueError("Root path must not be empty")
+    path_arg = raw_path if os.path.isabs(raw_path) else raw_path.replace("\\", "/")
+    if os.path.isabs(raw_root) and os.path.isabs(path_arg):
+        norm_root = Path(os.path.normpath(raw_root))
+        norm_path = Path(os.path.normpath(path_arg))
+    elif os.path.isabs(raw_root) or not os.path.isabs(path_arg):
+        norm_root = Path(os.path.normpath(raw_root))
+        norm_path = Path(os.path.normpath(os.path.join(norm_root, path_arg)))
+    else:
+        norm_root = Path(os.path.abspath(raw_root))
+        norm_path = Path(os.path.normpath(path_arg))
+
+    rel = norm_path.relative_to(norm_root)
+    if not rel.parts or rel == Path(".") or ".." in rel.parts:
+        raise ValueError(f"Invalid source path relative to root: {path}")
+    return norm_path, norm_root
+
+
 def analyze_source(source: str, path: str | Path, root: str | Path | None = None) -> dict[str,Any]:
     """Parse one source file without executing it."""
-    path = Path(path)
-    root = Path(root) if root is not None else (Path.cwd() if not path.is_absolute() else path.parent)
-    path = path.resolve() if path.is_absolute() else (root/path).resolve()
-    root = root.resolve()
-    tree = ast.parse(source,filename=str(path),type_comments=True)
-    collector = _Collector(source,path,root,tree)
+    norm_path, norm_root = _normalize_source_paths(path, root)
+    tree = ast.parse(source,filename=str(norm_path),type_comments=True)
+    collector = _Collector(source,norm_path,norm_root,tree)
     for function in collector.functions:
         function["_classes"] = collector.classes
         function["_exports"] = collector.exports
@@ -621,12 +1050,85 @@ def parse_source(source: str, path: str | Path, root: str | Path | None = None) 
     return analyze_source(source,path,root)["functions"]
 
 
+def _reject_symlink_parts(start: Path, parts: tuple[str, ...], *, check_only_below: Path | None = None) -> None:
+    cur = start
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if (check_only_below is None or (cur != check_only_below and cur.is_relative_to(check_only_below))) and cur.is_symlink():
+            raise ValueError(f"Symlink component rejected: {cur}")
+
+
+def _validated_repo_file(filepath: str | Path, root_dir: str | Path) -> tuple[Path, Path, Path]:
+    """Verify filepath stays inside root_dir with no symlinks below root_dir."""
+    raw_file = os.fspath(filepath)
+    raw_root = os.fspath(root_dir)
+    if not raw_file or "\x00" in raw_file or not raw_root or "\x00" in raw_root:
+        raise ValueError("Invalid file or root path")
+    root_path = Path(root_dir)
+    root_resolved = root_path.resolve()
+    root_lex = Path(os.path.normpath(os.path.abspath(root_path)))
+    fp = Path(raw_file)
+
+    if fp.is_absolute():
+        candidate = fp
+        cand_lex = Path(os.path.normpath(raw_file))
+        base = next((b for b in (root_lex, root_resolved) if cand_lex.is_relative_to(b)), None)
+        if base is None:
+            raise ValueError(f"Path outside root: {filepath}")
+        rel_lex = cand_lex.relative_to(base)
+        if rel_lex == Path(".") or ".." in rel_lex.parts:
+            raise ValueError(f"Path outside root: {filepath}")
+        _reject_symlink_parts(base, rel_lex.parts)
+        if ".." in fp.parts:
+            _reject_symlink_parts(Path(fp.anchor), fp.parts[1:], check_only_below=base)
+    else:
+        rel_raw = raw_file.replace("\\", "/")
+        fp_rel = Path(rel_raw)
+        if fp_rel.is_absolute():
+            raise ValueError(f"Path outside root: {filepath}")
+        candidate = root_path / fp_rel
+        _reject_symlink_parts(root_path, fp_rel.parts)
+        cand_lex = Path(os.path.normpath(os.path.join(root_lex, rel_raw)))
+        rel_lex = cand_lex.relative_to(root_lex)
+        if rel_lex == Path(".") or ".." in rel_lex.parts:
+            raise ValueError(f"Path escapes root: {filepath}")
+        _reject_symlink_parts(root_path, rel_lex.parts)
+
+    cand_resolved = candidate.resolve()
+    if cand_resolved == root_resolved or not cand_resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Resolved path escapes root: {filepath}")
+    return candidate, rel_lex, root_resolved
+
+
 def analyze_file(filepath: str | Path, root_dir: str | Path | None = None) -> dict[str,Any] | None:
-    path = Path(filepath).resolve()
     try:
-        return analyze_source(path.read_text(encoding="utf-8"),path,root_dir)
-    except (OSError,UnicodeDecodeError,SyntaxError) as exc:
-        logger.warning("Skipping %s: %s",path,type(exc).__name__)
+        if root_dir is not None:
+            candidate, rel_lex, root_resolved = _validated_repo_file(filepath, root_dir)
+            source = candidate.read_text(encoding="utf-8")
+            return analyze_source(source, rel_lex, root_resolved)
+        raw_file = os.fspath(filepath)
+        if not raw_file or "\x00" in raw_file:
+            raise ValueError("Invalid file path")
+        fp = Path(raw_file)
+        if fp.is_absolute():
+            norm_path = Path(os.path.normpath(raw_file))
+            if fp.is_symlink() or norm_path.is_symlink():
+                raise ValueError(f"Symlink file rejected: {filepath}")
+            return analyze_source(norm_path.read_text(encoding="utf-8"), norm_path, None)
+        rel_raw = raw_file.replace("\\", "/")
+        rel_fp = Path(rel_raw)
+        if rel_fp.is_absolute():
+            raise ValueError(f"Invalid relative file path: {filepath}")
+        _reject_symlink_parts(Path("."), rel_fp.parts)
+        norm_path, _ = _normalize_source_paths(rel_raw, None)
+        return analyze_source(norm_path.read_text(encoding="utf-8"), raw_file, None)
+    except (OSError,UnicodeDecodeError,SyntaxError,ValueError,RuntimeError) as exc:
+        logger.warning("Skipping %s: %s",filepath,type(exc).__name__)
         return None
 
 
@@ -635,20 +1137,33 @@ def parse_file(filepath: str | Path, root_dir: str | Path | None = None) -> list
     return analysis["functions"] if analysis else []
 
 
+def _merge_exports(exports: dict[str, str | None], incoming: dict[str, str | None]) -> None:
+    for key, target in incoming.items():
+        if key not in exports:
+            exports[key] = target
+        elif exports[key] != target:
+            exports[key] = None
+
+
 def build_registry(functions: list[dict[str,Any]], *, modules=()) -> dict[str,Any]:
     by_name, by_id = {}, {}
     classes, exports = {}, {}
     for item in modules:
         classes.update(item["classes"])
-        exports.update(item["exports"])
+        _merge_exports(exports,item["exports"])
     for item in functions:
         by_name.setdefault(item["name"],[]).append(item)
         by_id.setdefault(item["id"],[]).append(item)
         classes.update(item.get("_classes",{}))
-        exports.update(item.get("_exports",{}))
+        _merge_exports(exports,item.get("_exports",{}))
     unique = {key:items[0] for key,items in by_id.items() if len(items)==1}
+    factories = {
+        key:item["_factory_return"]
+        for key,item in unique.items()
+        if item.get("_factory_return") and not item.get("is_async")
+    }
     return {"by_id":unique,"by_qualified":unique,"by_name":by_name,
-            "classes":classes,"exports":exports,"mro":{}}
+            "classes":classes,"exports":exports,"factories":factories,"mro":{}}
 
 
 def _expand(target, exports):
@@ -657,7 +1172,11 @@ def _expand(target, exports):
         visited.add(target)
         parts = target.split(".")
         for size in range(len(parts),0,-1):
-            if replacement := exports.get(".".join(parts[:size])):
+            prefix = ".".join(parts[:size])
+            if prefix in exports:
+                replacement = exports[prefix]
+                if not replacement:
+                    return None
                 target = ".".join((replacement,*parts[size:]))
                 break
         else:
@@ -706,11 +1225,34 @@ def _method(receiver,member,registry,*,super_call=False):
     return None,None
 
 
+def _resolve_receiver(receiver: str | None, registry: dict[str, Any]) -> str | None:
+    seen: set[str] = set()
+    factories = registry.get("factories", {})
+    classes = registry["classes"]
+    exports = registry["exports"]
+    for _ in range(8):
+        if not receiver or receiver in seen:
+            return None
+        seen.add(receiver)
+        if receiver in classes:
+            return receiver
+        target = factories.get(receiver)
+        if not target:
+            return None
+        receiver = _expand(target, exports)
+    if receiver and receiver not in seen and receiver in classes:
+        return receiver
+    return None
+
+
 def resolve_call(site, registry):
     target = _expand(site.get("target"),registry["exports"])
     if not target:
         return None,None
-    if receiver := _expand(site.get("receiver"),registry["exports"]):
+    if site.get("receiver"):
+        receiver = _resolve_receiver(_expand(site.get("receiver"),registry["exports"]),registry)
+        if not receiver:
+            return None,None
         return _method(receiver,target.rsplit(".",1)[-1],registry,super_call=site["super_call"])
     if target in registry["classes"]:
         return _method(target,"__init__",registry)
@@ -720,6 +1262,131 @@ def resolve_call(site, registry):
     if parent in registry["classes"]:
         return _method(parent,member,registry)
     return None,None
+
+
+_MAX_ALIASES_PER_SYMBOL = 64
+
+
+def resolve_aliases(
+    functions: list[dict[str, Any]],
+    registry: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """Return bounded, statically proven alias names for unambiguous indexed functions."""
+    registry = registry or build_registry(functions)
+    by_id: dict[str, dict[str, Any]] = registry["by_id"]
+    classes: dict[str, list[str | None]] = registry["classes"]
+    exports: dict[str, str | None] = registry["exports"]
+
+    all_symbol_ids: set[str] = {item["id"] for item in functions if item.get("id")} | set(by_id)
+    defined_modules: set[str] = {item["module"] for item in functions if item.get("module")}
+    for cls_id in classes:
+        prefix = cls_id.rpartition(".")[0]
+        while prefix and prefix in classes:
+            prefix = prefix.rpartition(".")[0]
+        if prefix:
+            defined_modules.add(prefix)
+
+    symbols_by_module: dict[str, list[dict[str, Any]]] = {}
+    for item in by_id.values():
+        mod = item.get("module")
+        if not mod:
+            continue
+        owner = item["id"].rpartition(".")[0]
+        while owner in classes:
+            owner = owner.rpartition(".")[0]
+        if owner == mod:
+            symbols_by_module.setdefault(mod, []).append(item)
+
+    defined_members: dict[str, set[str]] = {}
+    unique_methods: dict[str, dict[str, str]] = {}
+    for sym_id in all_symbol_ids:
+        owner, _, member = sym_id.rpartition(".")
+        if owner in classes and member:
+            defined_members.setdefault(owner, set()).add(member)
+            if owner_fn := by_id.get(sym_id):
+                unique_methods.setdefault(owner, {})[member] = owner_fn["id"]
+
+    blocked_aliases: set[str] = all_symbol_ids | set(classes) | defined_modules
+    claimed_targets: dict[str, set[str]] = {}
+
+    def offer(alias: str, target_id: str) -> None:
+        if not alias or alias in blocked_aliases or alias == target_id:
+            return
+        if alias in exports:
+            expanded = _expand(alias, exports)
+            if expanded != target_id:
+                claimed_targets.setdefault(alias, set()).update((target_id, expanded or "<ambiguous>"))
+                return
+        claimed_targets.setdefault(alias, set()).add(target_id)
+
+    def resolved_class_methods(cls_id: str) -> dict[str, str]:
+        lineage = _mro(cls_id, registry)
+        if lineage is None:
+            return dict(unique_methods.get(cls_id, {}))
+        resolved: dict[str, str] = {}
+        seen_members: set[str] = set()
+        for ancestor in lineage:
+            if ancestor == "builtins.object":
+                continue
+            for member in defined_members.get(ancestor, ()):
+                if member in seen_members:
+                    continue
+                seen_members.add(member)
+                if fn_id := unique_methods.get(ancestor, {}).get(member):
+                    resolved[member] = fn_id
+        return resolved
+
+    for alias, raw_target in exports.items():
+        if raw_target is None:
+            claimed_targets.setdefault(alias, set()).add("<ambiguous>")
+            continue
+        target = _expand(alias, exports)
+        if not target:
+            claimed_targets.setdefault(alias, set()).add("<ambiguous>")
+            continue
+        if target in by_id:
+            offer(alias, target)
+            continue
+        if target in classes:
+            for member, fn_id in resolved_class_methods(target).items():
+                offer(f"{alias}.{member}", fn_id)
+            continue
+        if target in defined_modules:
+            if alias == target or alias.startswith(f"{target}.") or target.startswith(f"{alias}."):
+                continue
+            for fn in symbols_by_module.get(target, ()):
+                if qualname := fn.get("qualname"):
+                    offer(f"{alias}.{qualname}", fn["id"])
+
+    for cls_id in classes:
+        lineage = _mro(cls_id, registry)
+        if lineage is None:
+            continue
+        seen_members = set(defined_members.get(cls_id, ()))
+        for ancestor in lineage[1:]:
+            if ancestor == "builtins.object":
+                continue
+            for member in defined_members.get(ancestor, ()):
+                if member in seen_members:
+                    continue
+                seen_members.add(member)
+                if fn_id := unique_methods.get(ancestor, {}).get(member):
+                    candidate = f"{cls_id}.{member}"
+                    if candidate in exports:
+                        continue
+                    offer(candidate, fn_id)
+
+    aliases_by_fn: dict[str, list[str]] = {fn_id: [] for fn_id in by_id}
+    for alias, targets in claimed_targets.items():
+        if len(targets) == 1:
+            target_id = next(iter(targets))
+            if target_id in aliases_by_fn and alias != target_id:
+                aliases_by_fn[target_id].append(alias)
+
+    return {
+        fn_id: sorted(set(aliases))[:_MAX_ALIASES_PER_SYMBOL]
+        for fn_id, aliases in aliases_by_fn.items()
+    }
 
 
 def build_global_graph(functions: list[dict[str,Any]], registry: dict[str,Any] | None = None) -> list[dict[str,Any]]:
@@ -732,12 +1399,15 @@ def build_global_graph(functions: list[dict[str,Any]], registry: dict[str,Any] |
             key = (caller["id"],callee["id"],site["line"],site["column"])
             if key not in seen:
                 seen.add(key)
-                edges.append({
+                edge = {
                     "from":caller["id"],"from_file":caller["file"],"to":callee["id"],"to_file":callee["file"],
                     "call":site["expression"],"confidence":confidence,
                     **{name:site[name] for name in ("line","column","keywords","positional_count","starred",
                                                    "result_keys","usage","awaited")},
-                })
+                }
+                if "delivery" in site:
+                    edge["delivery"] = site["delivery"]
+                edges.append(edge)
     return edges
 
 def _json(text: str) -> dict[str, str]:
@@ -804,7 +1474,7 @@ def analyze_project(root_dir: str | Path, *, generate_missing_docstrings: bool =
         enrich_docstrings(functions)
     edges = build_global_graph(functions,build_registry(functions,modules=modules))
     for function in functions:
-        for key in ("source", "call_sites", "_classes", "_exports"):
+        for key in ("source", "call_sites", "_classes", "_exports", "_factory_return"):
             function.pop(key, None)
     return {"root": str(root), "files_scanned": len(files), "functions": functions, "edges": edges}
 
