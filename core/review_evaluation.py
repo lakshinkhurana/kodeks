@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from core.eval_ledger import EvaluationBudgetDenied, EvaluationLedger, EvaluationSpec
 from core.github_api import DiffLimitExceeded, fetch_pr_diff, get_current_pr
 from core.github_auth import get_installation_token
-from core.review_checkpoint import CheckpointUnavailable
+from core.review_checkpoint import CheckpointUnavailable, ReviewCheckpoint
 
 router = APIRouter(prefix="/_internal/review-evaluation", include_in_schema=False)
 _INDEX_HEADER = re.compile(r"index [0-9a-f]+\.\.[0-9a-f]+( [0-7]+)?\n")
@@ -54,7 +54,8 @@ class ReviewEvaluation:
         except (KeyError, TypeError, ValueError):
             raise RuntimeError("Invalid paired evaluation configuration") from None
         ledger = EvaluationLedger(durable.jobs.database["review_evaluations"], spec)
-        return cls(spec, ledger, durable.checkpoint, installation_id, token_sha256)
+        checkpoint = ReviewCheckpoint(durable.jobs.database["review_evaluation_checkpoints"])
+        return cls(spec, ledger, checkpoint, installation_id, token_sha256)
 
     def in_repository(self, repository):
         return repository.lower() == self.spec.repository
@@ -90,7 +91,16 @@ def _reply(payload, status=200):
 
 
 def _result_reply(data):
-    return _reply({"comments": data["comments"], **data["metadata"]}) if data is not None else _reply({"status": "pending"}, 404)
+    if data is None:
+        return _reply({"status": "pending"}, 404)
+    return _reply({"comments": data["comments"], **data["metadata"]})
+
+
+def _ledger_reply(evaluation):
+    stats = evaluation.ledger.read()
+    revision = os.getenv("RENDER_GIT_COMMIT", "")
+    stats["release_sha"] = revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None
+    return _reply(stats)
 
 
 def _authorized(request):
@@ -109,7 +119,7 @@ def prepare(request: Request):
         return _reply({"status": "unavailable"}, 404)
     try:
         evaluation.ledger.prepare()
-        return _reply(evaluation.ledger.read())
+        return _ledger_reply(evaluation)
     except EvaluationBudgetDenied:
         return _reply({"status": "ledger_unavailable"}, 503)
 
@@ -120,7 +130,7 @@ def ledger(request: Request):
     if not evaluation:
         return _reply({"status": "unavailable"}, 404)
     try:
-        return _reply(evaluation.ledger.read())
+        return _ledger_reply(evaluation)
     except EvaluationBudgetDenied:
         return _reply({"status": "ledger_unavailable"}, 503)
 

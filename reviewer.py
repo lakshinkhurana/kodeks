@@ -482,8 +482,9 @@ def sendRequest(
                 case_id = evaluation.check_pr(pr, head_sha, installation_id)
             except EvaluationBudgetDenied:
                 return ReviewResult(success=False, error="PR does not match the frozen evaluation", skipped=True)
-            if checkpoint is not evaluation.checkpoint:
+            if checkpoint is None:
                 return ReviewResult(success=False, error="Evaluation checkpoint unavailable", retryable=True)
+            checkpoint = evaluation.checkpoint
         base = pr["base"]
         base_sha = base["sha"]
         repo_id = (base.get("repo") or {}).get("id")
