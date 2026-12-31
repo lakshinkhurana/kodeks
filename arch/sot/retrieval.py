@@ -184,6 +184,14 @@ def retrieve_context(
         for targets,reason,seed,method in groups:
             for target in targets:
                 fact=resolved.get(target)
+                # Head definitions, changed ancestry and changed exports override
+                # inherited/re-export aliases from the base snapshot.
+                if reason!="removed_or_modified_call" and (not fact or fact.id!=target):
+                    if target in changes.head_definitions or any(
+                        target==prefix or target.startswith(prefix+".")
+                        for prefix in changes.stale_alias_prefixes
+                    ):
+                        break
                 if fact and (not method or fact.class_name):
                     if fact.id in visited or len(visited)<cap:
                         offer(fact.id,reason,1,seed,104 if reason!="changed_guard" else 88)
@@ -216,9 +224,14 @@ def retrieve_context(
                 caller=edge.from_symbol
                 accepted=offer(caller,reason,depth,seed,rank-18*(depth-1))
                 if (accepted or caller in changed) and kind in {
-                    "return_contract","returned_value","propagated_return"
+                    "return_contract","return_keys","returned_value","propagated_return"
                 } and edge.call_site.get("usage")=="return":
-                    next_frontier.append((caller,seed,"propagated_return",frozenset()))
+                    # Whole-value forwarding preserves a contract; computations
+                    # only establish that the caller's returned value may change.
+                    if kind in {"return_contract","return_keys"} and edge.call_site.get("delivery")=="forwarded":
+                        next_frontier.append((caller,seed,kind,keys))
+                    else:
+                        next_frontier.append((caller,seed,"propagated_return",frozenset()))
         frontier=sorted(set(next_frontier))[:limits.visited]
 
     offer_downstream(limits.visited)
@@ -231,7 +244,7 @@ def retrieve_context(
         descendants={}
         for edge in store.get_neighbors(snapshot,sorted(frontier),incoming=False,limit=limits.visited*2):
             parent=frontier.get(edge.from_symbol)
-            if not parent or edge.call_site.get("usage")!="return" or (edge.to_symbol,parent.seed) in traversed:
+            if not parent or edge.call_site.get("delivery")!="forwarded" or (edge.to_symbol,parent.seed) in traversed:
                 continue
             if len(traversed)>=limits.visited or not visit(edge.to_symbol):
                 break

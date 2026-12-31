@@ -141,6 +141,68 @@ class RetrievalTests(unittest.TestCase):
         self.assertLessEqual(tiny.visited,2)
         self.assertLessEqual(single.visited,1)
 
+    def test_downstream_contract_requires_whole_forwarding(self):
+        old="def start():\n    return 0\n"
+        new="from service import direct, derived\ndef start():\n    return direct() + derived()\n"
+        self.index({"client.py":old,"service.py":
+                    "def leaf():\n    return 1\n"
+                    "def direct():\n    return leaf()\n"
+                    "def derived():\n    return leaf() + 1\n"})
+        result=self.retrieve("client.py",old,new)
+        items={item.symbol_id:item for item in result.items}
+        self.assertEqual(set(items),{"service.direct","service.derived","service.leaf"})
+        self.assertEqual(items["service.leaf"].seed,"client.start")
+        # The derived function alone cannot claim a forwarded contract.
+        new_derived="from service import derived\ndef start():\n    return derived()\n"
+        self.assertEqual(set(self.ids(self.retrieve("client.py",old,new_derived))),{"service.derived"})
+
+    def test_upstream_contract_forwarding_and_derived_values(self):
+        old="def source() -> int:\n    return 1\n"
+        new=old.replace("int","str")
+        self.index({"service.py":old,"proxy.py":
+                    "from service import source\n"
+                    "def direct():\n    return source()\n"
+                    "def derived():\n    return source() + 1\n"
+                    "def outer_direct():\n    return direct()\n"
+                    "def outer_derived():\n    return derived()\n"})
+        items={item.symbol_id:item for item in self.retrieve("service.py",old,new).items}
+        self.assertEqual(items["proxy.outer_direct"].reason,"return_contract")
+        self.assertEqual(items["proxy.outer_derived"].reason,"propagated_return")
+
+    def test_head_override_blocks_base_inherited_alias_for_added_calls(self):
+        old=("class Base:\n    def work(self):\n        return 1\n"
+             "class Sub(Base):\n    pass\n"
+             "def call():\n    return 0\n")
+        new=old.replace("    pass\n","    def work(self):\n        return 2\n").replace("return 0","return Sub().work()")
+        self.index({"service.py":old})
+        self.assertNotIn("service.Base.work",self.ids(self.retrieve("service.py",old,new)))
+        old_call=old.replace("return 0","return Sub().work()")
+        self.index({"service.py":old_call})
+        removed=old_call.replace("return Sub().work()","return 0")
+        self.assertIn("service.Base.work",self.ids(self.retrieve("service.py",old_call,removed)))
+
+    def test_changed_ancestry_blocks_stale_inherited_alias(self):
+        old=("class Base:\n    def work(self):\n        return 1\n"
+             "class Other:\n    def work(self):\n        return 2\n"
+             "class Sub(Base):\n    pass\n"
+             "def call():\n    return 0\n")
+        new=old.replace("Sub(Base)","Sub(Other)").replace("return 0","return Sub().work()")
+        self.index({"service.py":old})
+        self.assertNotIn("service.Base.work",self.ids(self.retrieve("service.py",old,new)))
+
+    def test_changed_export_blocks_stale_alias_for_new_call(self):
+        old_api="from first import work as run\n"
+        new_api="from second import work as run\n"
+        old_client="def call():\n    return 0\n"
+        new_client="from api import run\ndef call():\n    return run()\n"
+        self.index({"api.py":old_api,"client.py":old_client,
+                    "first.py":"def work():\n    return 1\n",
+                    "second.py":"def work():\n    return 2\n"})
+        result=retrieve_context(self.repo,["api.py","client.py"],self.store,"base",
+            sources={"api.py":(old_api,new_api),"client.py":(old_client,new_client)},
+            diff=file_diff("api.py",old_api,new_api)+file_diff("client.py",old_client,new_client))
+        self.assertNotIn("first.work",self.ids(result))
+
     def test_revision_pin_and_repository_identity(self):
         old="def values():\n    return 2\n"
         new=old.replace("2","3")

@@ -13,6 +13,8 @@ from core.diff_parser import changed_files_for_context
 @dataclass
 class ChangeSet:
     definitions: set[str] = field(default_factory=set)
+    head_definitions: set[str] = field(default_factory=set)
+    stale_alias_prefixes: set[str] = field(default_factory=set)
     upstream: dict[str, tuple[str, frozenset[str]]] = field(default_factory=dict)
     downstream: list[tuple[tuple[str,...],str,str,bool]] = field(default_factory=list)
     touched: dict[str, set[int]] = field(default_factory=dict)
@@ -190,6 +192,10 @@ def analyze_changes(diff: str, sources: dict[str,tuple[str | None,str | None]]) 
         old_sites={f["id"]:f["call_sites"] for f in before["functions"]}
         new_sites={f["id"]:f["call_sites"] for f in after["functions"]}
         old_classes,new_classes=before["classes"],after["classes"]
+        changes.head_definitions.update(revised)
+        for old_map,new_map in ((old_classes,new_classes),(before["exports"],after["exports"])):
+            changes.stale_alias_prefixes.update(key for key in old_map.keys() | new_map.keys()
+                                                if old_map.get(key)!=new_map.get(key))
         changed_classes={identity for identity in set(old_classes)&set(new_classes)
                          if old_classes[identity]!=new_classes[identity]}
         for identity in sorted(set(original)|set(revised)):
