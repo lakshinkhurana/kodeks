@@ -190,7 +190,7 @@ class ReviewerParsingTests(unittest.TestCase):
         mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
 
     def test_prompt_rules_and_model_prompt_ordering(self):
-        for phrase in ("untrusted", "concrete", "failure mode", "awaiting a non-awaitable", "[]", "suggested_patch"):
+        for phrase in ("untrusted", "concrete", "persisted state", "failure mode", "awaiting a non-awaitable", "[]", "suggested_patch"):
             self.assertIn(phrase, PROMPT.lower())
         self.assertNotIn("invoking a synchronous function with 'await'", PROMPT.lower())
         self.assertNotIn("PR DIFF:", PROMPT)
@@ -274,6 +274,79 @@ class ReviewerParsingTests(unittest.TestCase):
         mock_base.assert_called_once_with("tok", "owner", "repo", base_sha, ["caller.py"])
         joined_logs = "\n".join(logs.output)
         self.assertNotIn("UNIQUE_SECRET_BODY_LINE", joined_logs)
+
+    def test_changed_sot_context_surfaces_state_change_chain_and_prompt_budget(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import difflib
+        import mongomock
+        from arch.sot import SourceOfTruthStore, index_repository
+
+        base_sha = "e" * 40
+        head_sha = "f" * 40
+        enums_src = "from enum import Enum\nclass PayState(Enum):\n    PENDING = 'pending'\n    CAPTURED = 'captured'\n"
+        old_orders = (
+            "from enums import PayState\n"
+            "from receipts import record_payment\n"
+            "class Payment:\n"
+            "    def __init__(self):\n"
+            "        self.state = PayState.PENDING\n"
+            "    def capture(self):\n"
+            "        self.state = PayState.PENDING\n"
+            "def settle(pay: Payment):\n"
+            "    pay.capture()\n"
+            "    return record_payment(pay)\n"
+        )
+        new_orders = old_orders.replace("    def capture(self):\n        self.state = PayState.PENDING\n",
+                                        "    def capture(self):\n        self.state = PayState.CAPTURED\n")
+        receipts_src = (
+            "from orders import Payment\n"
+            "ROWS = []\n"
+            "def serialize_payment(pay: Payment) -> dict:\n"
+            "    return {'state': pay.state.value}\n"
+            "def record_payment(pay: Payment) -> dict:\n"
+            "    row = serialize_payment(pay)\n"
+            "    ROWS.append(row)\n"
+            "    return row\n"
+            "def fetch_rows() -> list:\n"
+            "    return list(ROWS)\n"
+        )
+        metrics_src = (
+            "from enums import PayState\n"
+            "from receipts import fetch_rows\n"
+            "def count_pending_settlements() -> int:\n"
+            "    return sum(1 for r in fetch_rows() if r['state'] == PayState.PENDING.value)\n"
+        )
+        store = SourceOfTruthStore(db=mongomock.MongoClient().test)
+        with TemporaryDirectory() as root:
+            for name, text in (("enums.py", enums_src), ("orders.py", old_orders),
+                               ("receipts.py", receipts_src), ("metrics.py", metrics_src)):
+                (Path(root) / name).write_text(text)
+            index_repository(root, "owner/repo", base_sha, store, repo_id=9)
+
+        diff = "diff --git a/orders.py b/orders.py\n" + "".join(
+            difflib.unified_diff(old_orders.splitlines(True), new_orders.splitlines(True),
+                                 fromfile="a/orders.py", tofile="b/orders.py")
+        )
+        base_map = {"receipts.py": receipts_src, "metrics.py": metrics_src}
+        with patch("reviewer.fetch_review_sources", return_value={"orders.py": (old_orders, new_orders)}), patch(
+            "reviewer.fetch_base_sources", side_effect=lambda *a: {p: base_map[p] for p in a[4][:2] if p in base_map}
+        ) as mock_base, self.assertLogs("reviewer", level="INFO") as logs:
+            ctx = _changed_sot_context("owner/repo", ["orders.py"], store, head_sha, base_sha, 9, "tok", diff)
+
+        self.assertIsNotNone(ctx)
+        self.assertIn("count_pending_settlements", ctx)
+        self.assertIn("serialize_payment", ctx)
+        self.assertIn("PayState.PENDING.value", ctx)
+        self.assertIn("pay.state.value", ctx)
+        self.assertNotIn("orders.py:", ctx.split("REFERENCED BASE CODE", 1)[1])
+        self.assertEqual(mock_base.call_args.args[:4], ("tok", "owner", "repo", base_sha))
+        self.assertNotIn("pay.state.value", "\n".join(logs.output))
+
+        prompt_text = _build_model_prompt(diff, ctx)
+        self.assertLessEqual(len(prompt_text.encode()), MAX_MODEL_INPUT_BYTES)
+        self.assertLess(prompt_text.index(PROMPT.strip()), prompt_text.index(ctx))
+        self.assertTrue(prompt_text.endswith("PR DIFF:\n\n" + diff))
 
     def test_send_request_handles_llm_timeout_gracefully(self):
         timeout_result = ReviewResult(

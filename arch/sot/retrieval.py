@@ -1,11 +1,13 @@
 """Revision-pinned, bounded retrieval using qualified call and contract evidence."""
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 import os
 from pathlib import PurePosixPath
 
-from arch.sot.changes import analyze_changes
+from arch.graph import _annotation, _arguments
+from arch.sot.changes import _nodes, analyze_changes, fn_local_names, module_symbol_bindings, resolve_enum_member
 
 
 _EXCERPT_MARKER = "=== REFERENCED BASE CODE (UNTRUSTED EVIDENCE) ==="
@@ -27,6 +29,8 @@ _EXCERPT_REASONS = frozenset({
     "forwarded_contract",
     "inheritance",
     "removed_or_modified_call",
+    "state_old_enum_reader",
+    "state_field_consumer",
 })
 
 
@@ -84,6 +88,8 @@ _REASON={
     "propagated_return": "consumes an affected caller's return value",
     "forwarded_contract": "supplies a return value forwarded by the changed callee",
     "exception_contract": "calls a definition whose exception contract changed",
+    "state_old_enum_reader": "compares or filters by the prior enum state of a changed field",
+    "state_field_consumer": "reads or serializes the changed field downstream",
     "diff_lines": "calls a definition touched by the diff",
 }
 
@@ -181,7 +187,240 @@ def _clip_excerpt_block(header,numbered,win_start,anchor_line,budget):
     return header+prefix+"".join(chosen)+suffix
 
 
-def _expand_source_excerpts(items,facts,limits,commit_sha,changed_files,changes,sources,source_loader):
+def _index_functions_in_tree(tree,mod):
+    functions={}
+    def walk(stmts,scope):
+        for stmt in stmts:
+            if isinstance(stmt,ast.ClassDef):
+                walk(stmt.body,(*scope,stmt.name))
+            elif isinstance(stmt,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                identity=".".join((mod,*scope,stmt.name))
+                functions[(identity,stmt.lineno)]=stmt
+    walk(tree.body,())
+    return functions
+
+
+def _receiver_compatibility(fn_node,bindings,class_id):
+    short_cls=class_id.rsplit(".",1)[-1]
+    class_mod=class_id.rpartition(".")[0]
+    compat={}
+    for arg in _arguments(fn_node):
+        if arg.annotation is None:
+            continue
+        ann=_annotation(arg.annotation,bindings,{})
+        if ann is None:
+            compat[arg.arg]=False
+            continue
+        same=(ann.target==class_id or (class_mod and ann.target.endswith(f".{short_cls}") and ann.target.startswith(class_mod))
+              or ann.target==short_cls)
+        compat[arg.arg]=same
+    return compat
+
+
+def _is_comparison_or_filter_use(node,parents):
+    cur=node
+    for _ in range(6):
+        parent=parents.get(cur)
+        if parent is None:
+            return False
+        if isinstance(parent,(ast.Assign,ast.AnnAssign)):
+            return False if cur in (parent.targets if isinstance(parent,ast.Assign) else [parent.target]) else False
+        if isinstance(parent,(ast.Compare,ast.MatchValue,ast.Subscript,ast.comprehension,ast.If)):
+            return True
+        if isinstance(parent,ast.Call) and parent.func is not cur:
+            return True
+        cur=parent
+    return False
+
+
+def _is_serialized_or_consumed(node,field_name,parents):
+    cur=node
+    for _ in range(6):
+        parent=parents.get(cur)
+        if parent is None:
+            return False
+        if isinstance(parent,(ast.Return,ast.Dict,ast.Yield)):
+            return True
+        if isinstance(parent,ast.Call) and parent.func is not cur:
+            return True
+        if isinstance(parent,ast.Assign) and any(
+            isinstance(t,ast.Subscript) and isinstance(t.slice,ast.Constant) and t.slice.value==field_name
+            for t in parent.targets
+        ):
+            return True
+        cur=parent
+    return False
+
+
+def _fn_mentions_field(fn_node,field_name):
+    for node in _nodes(fn_node):
+        if isinstance(node,ast.Attribute) and node.attr==field_name:
+            return True
+        if isinstance(node,ast.Constant) and node.value==field_name:
+            return True
+        if isinstance(node,ast.Name) and node.id==field_name:
+            return True
+        if isinstance(node,ast.keyword) and node.arg==field_name:
+            return True
+    return False
+
+
+def _collect_state_change_candidates(
+    repository,snapshot,store,changes,changed_files,sources,source_loader,limits,facts,offer
+):
+    if not changes.state_changes:
+        return {}
+    excluded=set(changed_files)|set(changes.touched)
+    if sources:
+        excluded.update(
+            path for path,pair in sources.items()
+            if not isinstance(pair,tuple) or len(pair)!=2 or pair[0] is None or pair[0]!=pair[1]
+        )
+    file_scores={}
+    connected_to_changed=set()
+    resolved_facts=dict(facts)
+
+    for sc in changes.state_changes[:4]:
+        file_syms=store.get_symbols(repository,files=[sc.rel_file],snapshot=snapshot)
+        for s in file_syms:
+            resolved_facts[s.id]=s
+        seed_ids=sorted({sc.symbol_id,*(s.id for s in file_syms if s.id.startswith(f"{sc.class_id}."))})
+        incoming1=store.get_neighbors(snapshot,seed_ids,incoming=True,limit=limits.visited*2)
+        outgoing1=store.get_neighbors(snapshot,[sc.symbol_id],incoming=False,limit=limits.visited*2)
+        caller_ids=list(dict.fromkeys(e.from_symbol for e in incoming1))
+        co_callee_edges=store.get_neighbors(snapshot,caller_ids,incoming=False,limit=limits.visited*2) if caller_ids else []
+        hop1_ids=sorted((set(caller_ids)|{e.to_symbol for e in outgoing1+co_callee_edges})-set(seed_ids))[:limits.visited]
+        hop2_in=store.get_neighbors(snapshot,hop1_ids,incoming=True,limit=limits.visited*2) if hop1_ids else []
+        hop2_out=store.get_neighbors(snapshot,hop1_ids,incoming=False,limit=limits.visited*2) if hop1_ids else []
+
+        needed_ids=sorted({*hop1_ids,*(e.from_symbol for e in hop2_in),*(e.to_symbol for e in hop2_out)}-resolved_facts.keys())
+        if needed_ids:
+            for s in store.get_symbols(repository,symbol_ids=needed_ids,snapshot=snapshot):
+                resolved_facts[s.id]=s
+        hop1_files=sorted({
+            resolved_facts[sid].rel_file for sid in hop1_ids
+            if sid in resolved_facts and resolved_facts[sid].rel_file!=sc.rel_file
+        })[:4]
+        sibling_in=[]
+        if hop1_files:
+            siblings=store.get_symbols(repository,files=hop1_files,snapshot=snapshot)
+            for s in siblings:
+                resolved_facts[s.id]=s
+            sibling_ids=[s.id for s in siblings]
+            sibling_in=store.get_neighbors(snapshot,sibling_ids,incoming=True,limit=limits.visited*2) if sibling_ids else []
+            extra_ids=sorted({e.from_symbol for e in sibling_in}-resolved_facts.keys())
+            if extra_ids:
+                for s in store.get_symbols(repository,symbol_ids=extra_ids,snapshot=snapshot):
+                    resolved_facts[s.id]=s
+
+        connected_to_changed.update(s.id for s in file_syms if s.id.startswith(f"{sc.class_id}."))
+        connected_to_changed.update(e.from_symbol for e in incoming1 if e.to_symbol==sc.symbol_id)
+        direct_callers={e.from_symbol for e in incoming1 if e.to_symbol==sc.symbol_id}
+        connected_to_changed.update(e.to_symbol for e in outgoing1)
+        connected_to_changed.update(e.to_symbol for e in co_callee_edges if e.from_symbol in direct_callers)
+        connected_to_changed.update(e.from_symbol for e in hop2_in+sibling_in if e.to_symbol in connected_to_changed)
+
+        parent_dir=PurePosixPath(sc.rel_file).parent
+        def bump(path,points):
+            if _safe_rel_py(path) and path not in excluded:
+                file_scores[path]=file_scores.get(path,0)+points
+
+        for edge in incoming1+outgoing1+co_callee_edges:
+            key_bonus=50 if sc.field_name in edge.call_site.get("result_keys",()) else 0
+            for sid in (edge.from_symbol,edge.to_symbol):
+                if sid in resolved_facts:
+                    bump(resolved_facts[sid].rel_file,30+key_bonus)
+        for edge in hop2_in+hop2_out+sibling_in:
+            key_bonus=50 if sc.field_name in edge.call_site.get("result_keys",()) else 0
+            for sid in (edge.from_symbol,edge.to_symbol):
+                if sid in resolved_facts:
+                    bump(resolved_facts[sid].rel_file,20+key_bonus)
+        for path in list(file_scores):
+            if PurePosixPath(path).parent==parent_dir:
+                file_scores[path]+=5
+
+    facts.update(resolved_facts)
+    ordered_unchanged=[path for path,_ in sorted(file_scores.items(),key=lambda kv:(-kv[1],kv[0]))]
+    cached_texts={}
+    if sources:
+        for path,pair in sources.items():
+            if isinstance(pair,tuple) and len(pair)==2 and isinstance(pair[0],str):
+                cached_texts[path]=pair[0]
+    to_fetch=[path for path in ordered_unchanged if path not in cached_texts][:4]
+    if to_fetch and source_loader is not None:
+        try:
+            loaded=source_loader(to_fetch) or {}
+        except Exception:
+            loaded={}
+        for path in to_fetch:
+            content=loaded.get(path)
+            if isinstance(content,str):
+                cached_texts[path]=content
+
+    inspect_paths=ordered_unchanged+[sc.rel_file for sc in changes.state_changes[:4] if sc.rel_file in cached_texts]
+    syms_by_file={}
+    for sym in resolved_facts.values():
+        syms_by_file.setdefault(sym.rel_file,[]).append(sym)
+    for rel_file in dict.fromkeys(inspect_paths):
+        text=cached_texts.get(rel_file)
+        if not text:
+            continue
+        file_candidates=syms_by_file.get(rel_file,())
+        if not file_candidates:
+            continue
+        try:
+            tree=ast.parse(text)
+        except (SyntaxError,ValueError,RecursionError):
+            continue
+        mod,bindings,local_classes,enum_classes=module_symbol_bindings(tree,rel_file)
+        ast_fns=_index_functions_in_tree(tree,mod)
+        for sym in file_candidates:
+            if sym.id in changes.definitions:
+                continue
+            fn_node=ast_fns.get((sym.id,sym.start_line))
+            if fn_node is None:
+                continue
+            parents={child:parent for parent in ast.walk(fn_node) for child in ast.iter_child_nodes(parent)}
+            locals_set=fn_local_names(fn_node)
+            for sc in changes.state_changes[:4]:
+                enum_hit=None
+                for node in _nodes(fn_node):
+                    if isinstance(node,ast.Attribute) and (
+                        resolved:=resolve_enum_member(
+                            node,bindings,local_classes,enum_classes,locals_set,allow_value_attr=True
+                        )
+                    )==(sc.enum_class,sc.old_member) and _is_comparison_or_filter_use(node,parents):
+                        enum_hit=node
+                        break
+                if enum_hit is not None:
+                    rank=125 if _fn_mentions_field(fn_node,sc.field_name) else 120
+                    offer(sym.id,"state_old_enum_reader",1,sc.symbol_id,rank,call_line=enum_hit.lineno)
+                    continue
+
+                compat=_receiver_compatibility(fn_node,bindings,sc.class_id)
+                class_member=sym.id.startswith(f"{sc.class_id}.")
+                is_connected=sym.id in connected_to_changed or class_member
+                field_hit=None
+                serialized=False
+                for node in _nodes(fn_node):
+                    if isinstance(node,ast.Attribute) and isinstance(node.ctx,ast.Load) and node.attr==sc.field_name:
+                        if isinstance(node.value,ast.Name):
+                            var=node.value.id
+                            allowed=compat.get(var)
+                            if allowed is False:
+                                continue
+                            if allowed is True or (allowed is None and is_connected):
+                                field_hit=node
+                                if _is_serialized_or_consumed(node,sc.field_name,parents):
+                                    serialized=True
+                                    break
+                if field_hit is not None:
+                    offer(sym.id,"state_field_consumer",1,sc.symbol_id,108 if serialized else 96,
+                          call_line=field_hit.lineno)
+    return {p:t for p,t in cached_texts.items() if p not in excluded}
+
+
+def _expand_source_excerpts(items,facts,limits,commit_sha,changed_files,changes,sources,source_loader,preloaded=None):
     if source_loader is None or limits.excerpt_bytes<=0 or not items:
         return ""
     excluded=set(changed_files)|set(changes.touched)
@@ -213,10 +452,14 @@ def _expand_source_excerpts(items,facts,limits,commit_sha,changed_files,changes,
     if not selected_files:
         return ""
     file_texts={}
+    if preloaded:
+        for path in selected_files:
+            if isinstance(preloaded.get(path),str):
+                file_texts[path]=preloaded[path]
     if sources:
         for path in selected_files:
             pair=sources.get(path)
-            if isinstance(pair,tuple) and len(pair)==2 and isinstance(pair[0],str) and pair[0]==pair[1]:
+            if path not in file_texts and isinstance(pair,tuple) and len(pair)==2 and isinstance(pair[0],str) and pair[0]==pair[1]:
                 file_texts[path]=pair[0]
     missing_paths=[path for path in selected_files if path not in file_texts]
     if missing_paths:
@@ -281,7 +524,7 @@ def retrieve_context(
         return RetrievalResult()
     changes=analyze_changes(diff,sources or {})
     missing=[path for path in changed_files if path in changes.touched and path not in changes.parsed_paths]
-    if not changes.upstream and not changes.downstream and not missing:
+    if not changes.upstream and not changes.downstream and not missing and not changes.state_changes:
         return RetrievalResult()
     snapshot=snapshot or store.get_snapshot(repository,commit_sha,repo_id=repo_id)
     if (snapshot is None or snapshot.commit_sha!=commit_sha or snapshot.repository!=repository
@@ -405,6 +648,10 @@ def retrieve_context(
                 descendants[edge.to_symbol]=candidates[edge.to_symbol]
         frontier=descendants
 
+    preloaded_state_files=_collect_state_change_candidates(
+        repository,snapshot,store,changes,changed_files,sources,source_loader,limits,facts,offer
+    )
+
     if not candidates:
         return RetrievalResult(visited=len(visited))
     remaining=sorted(candidates.keys()-facts.keys())
@@ -412,7 +659,10 @@ def retrieve_context(
         facts.update({item.id:item for item in store.get_symbols(repository,symbol_ids=remaining,snapshot=snapshot)})
     text,items=_ranked_prompt(candidates,facts,limits,changed_files)
     if text:
-        excerpts=_expand_source_excerpts(items,facts,limits,commit_sha,changed_files,changes,sources,source_loader)
+        excerpts=_expand_source_excerpts(
+            items,facts,limits,commit_sha,changed_files,changes,sources,source_loader,
+            preloaded=preloaded_state_files,
+        )
         if excerpts:
             text=f"{text}\n{excerpts}"
     return RetrievalResult(text,items,len(visited))

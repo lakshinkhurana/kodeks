@@ -8,6 +8,7 @@ import httpx
 import mongomock
 
 from arch.sot import SourceOfTruthStore, index_repository
+from arch.sot.changes import StateChange, analyze_changes
 from arch.sot.retrieval import ContextItem, RetrievalLimits, retrieve_context
 from core.github_api import _matches_diff, fetch_review_sources
 
@@ -493,3 +494,156 @@ class ExceptionAndExpansionTests(unittest.TestCase):
         self.assertIn("callee.leaf",self.ids(res))
         self.assertEqual(loader_calls,[])
         self.assertNotIn("REFERENCED BASE CODE",res.text)
+
+
+class StateChangeTests(unittest.TestCase):
+    repo="owner/repo"
+    index=RetrievalTests.index
+    retrieve=RetrievalTests.retrieve
+    ids=RetrievalTests.ids
+
+    def test_analyze_changes_extracts_qualified_enum_writes_and_rejects_ambiguous_or_dynamic(self):
+        old_orders=(
+            "from enum import Enum\n"
+            "class TaskState(Enum):\n"
+            "    OPEN = 'open'\n"
+            "    DONE = 'done'\n"
+            "    CLOSED = 'closed'\n"
+            "class FakeEnum:\n"
+            "    DONE = 'done'\n"
+            "    CLOSED = 'closed'\n"
+            "class Task:\n"
+            "    def finish(self):\n"
+            "        self.state = TaskState.DONE\n"
+            "    @classmethod\n"
+            "    def mark_cls(cls):\n"
+            "        cls.default_state = TaskState.DONE\n"
+            "    def string_write(self):\n"
+            "        self.state = 'done'\n"
+            "    def dynamic_write(self, val):\n"
+            "        self.state = compute(val)\n"
+            "    def ambiguous_write(self, flag):\n"
+            "        self.state = TaskState.DONE\n"
+            "    def non_enum_write(self):\n"
+            "        self.state = FakeEnum.DONE\n"
+            "def free_fn(other):\n"
+            "    other.state = TaskState.DONE\n"
+        )
+        new_orders=(
+            old_orders
+            .replace("self.state = TaskState.DONE\n","self.state = TaskState.CLOSED\n",1)
+            .replace("cls.default_state = TaskState.DONE\n","cls.default_state = TaskState.CLOSED\n",1)
+            .replace("self.state = 'done'\n","self.state = 'closed'\n",1)
+            .replace("self.state = compute(val)\n","self.state = other_compute(val)\n",1)
+            .replace("    def ambiguous_write(self, flag):\n        self.state = TaskState.DONE\n",
+                     "    def ambiguous_write(self, flag):\n        self.state = TaskState.CLOSED if flag else TaskState.DONE\n",1)
+            .replace("self.state = FakeEnum.DONE\n","self.state = FakeEnum.CLOSED\n",1)
+            .replace("other.state = TaskState.DONE\n","other.state = TaskState.CLOSED\n",1)
+        )
+        diff=file_diff("tasks.py",old_orders,new_orders)
+        cs=analyze_changes(diff,{"tasks.py":(old_orders,new_orders)})
+        self.assertEqual(
+            cs.state_changes,
+            [
+                StateChange("tasks.Task.finish","tasks.Task","state","tasks.TaskState","DONE","CLOSED","tasks.py"),
+                StateChange("tasks.Task.mark_cls","tasks.Task","default_state","tasks.TaskState","DONE","CLOSED","tasks.py"),
+            ],
+        )
+
+    def test_state_change_retrieves_bounded_causal_chain_and_excludes_unrelated_readers(self):
+        enums_src=(
+            "from enum import Enum\n"
+            "class JobStatus(Enum):\n"
+            "    QUEUED = 'queued'\n"
+            "    COMPLETED = 'completed'\n"
+            "    SETTLED = 'settled'\n"
+            "class TicketStatus(Enum):\n"
+            "    COMPLETED = 'completed'\n"
+        )
+        old_jobs=(
+            "from enums import JobStatus\n"
+            "from receipts import persist_receipt\n"
+            "class Job:\n"
+            "    def __init__(self, job_id: int):\n"
+            "        self.job_id = job_id\n"
+            "        self.status = JobStatus.QUEUED\n"
+            "    def mark_processed(self) -> None:\n"
+            "        self.status = JobStatus.COMPLETED\n"
+            "def finalize_job(job: Job) -> dict:\n"
+            "    job.mark_processed()\n"
+            "    return persist_receipt(job)\n"
+        )
+        new_jobs=old_jobs.replace("JobStatus.COMPLETED","JobStatus.SETTLED")
+        receipts_src=(
+            "from orders_unused import unused\n" if False else ""
+            "from jobs import Job\n"
+            "RECORDS = []\n"
+            "def _build_receipt(job: Job) -> dict:\n"
+            "    return {\n"
+            "        'id': job.job_id,\n"
+            "        'status': job.status.value,\n"
+            "    }\n"
+            "def persist_receipt(job: Job) -> dict:\n"
+            "    rec = _build_receipt(job)\n"
+            "    RECORDS.append(rec)\n"
+            "    return rec\n"
+            "def list_receipts() -> list:\n"
+            "    return list(RECORDS)\n"
+        )
+        metrics_src=(
+            "from enums import JobStatus, TicketStatus\n"
+            "from receipts import list_receipts\n"
+            "class Ticket:\n"
+            "    status = TicketStatus.COMPLETED\n"
+            "def generate_job_metrics() -> list:\n"
+            "    rows = list_receipts()\n"
+            "    return [r for r in rows if r['status'] == JobStatus.COMPLETED.value]\n"
+            "def queued_job_metrics() -> list:\n"
+            "    rows = list_receipts()\n"
+            "    return [r for r in rows if r['status'] == JobStatus.QUEUED.value]\n"
+            "def ticket_metrics(tickets: list[Ticket]) -> list:\n"
+            "    return [t for t in tickets if t.status == TicketStatus.COMPLETED]\n"
+        )
+        unrelated_src=(
+            "def check_http(resp) -> bool:\n"
+            "    return resp.status == 200\n"
+        )
+        self.index({
+            "enums.py":enums_src,
+            "jobs.py":old_jobs,
+            "receipts.py":receipts_src,
+            "metrics.py":metrics_src,
+            "unrelated.py":unrelated_src,
+        })
+        all_files={"enums.py":enums_src,"jobs.py":old_jobs,"receipts.py":receipts_src,
+                   "metrics.py":metrics_src,"unrelated.py":unrelated_src}
+        calls=[]
+        def loader(paths):
+            calls.append(list(paths))
+            return {p:all_files[p] for p in paths if p in all_files}
+
+        result=self.retrieve("jobs.py",old_jobs,new_jobs,source_loader=loader)
+        self.assertEqual(len(calls),1)
+        self.assertEqual([item.symbol_id for item in result.items[:2]],
+                         ["metrics.generate_job_metrics","receipts._build_receipt"])
+        items_by_id={item.symbol_id:item for item in result.items}
+        self.assertIn("metrics.generate_job_metrics",items_by_id)
+        self.assertIn("receipts._build_receipt",items_by_id)
+        self.assertEqual(items_by_id["metrics.generate_job_metrics"].reason,"state_old_enum_reader")
+        self.assertEqual(items_by_id["receipts._build_receipt"].reason,"state_field_consumer")
+        self.assertGreater(items_by_id["metrics.generate_job_metrics"].rank,
+                           items_by_id["receipts._build_receipt"].rank)
+        self.assertNotIn("metrics.queued_job_metrics",items_by_id)
+        self.assertNotIn("metrics.ticket_metrics",items_by_id)
+        self.assertNotIn("unrelated.check_http",items_by_id)
+
+        self.assertIn("REFERENCED BASE CODE (UNTRUSTED EVIDENCE)",result.text)
+        self.assertIn("metrics.py:",result.text)
+        self.assertIn("JobStatus.COMPLETED.value",result.text)
+        self.assertIn("receipts.py:",result.text)
+        self.assertIn("job.status.value",result.text)
+        self.assertNotIn("jobs.py:",result.text.split("REFERENCED BASE CODE",1)[1])
+
+        clean=self.retrieve("jobs.py",old_jobs,old_jobs.replace("def mark_processed(self) -> None:\n","def mark_processed(self) -> None:\n        \"\"\"Doc.\"\"\"\n"),source_loader=loader)
+        self.assertEqual(clean.items,())
+        self.assertFalse(clean.text)
