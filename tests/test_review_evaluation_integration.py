@@ -18,7 +18,7 @@ from core import review_evaluation, review_sync
 from core.eval_ledger import EvaluationBudgetDenied, EvaluationLedger, EvaluationSpec
 from core.github_api import find_review
 from core.review_checkpoint import CheckpointUnavailable, ReviewCheckpoint
-from reviewer import PROMPT, _checkpointed_generation, _request_llm_review, process_pull_request_review
+from reviewer import PROMPT, _build_model_prompt, _checkpointed_generation, _request_llm_review, process_pull_request_review
 
 
 DIFF = "diff --git a/x.py b/x.py\nindex 1234567..abcdef0 100644\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -237,8 +237,27 @@ class EvaluationIntegrationTests(TestCase):
             self.assertEqual(baseline.json()["evidence"]["usage"]["promptTokenCount"], 70)
             self.assertEqual(graph.json()["evidence"]["shared_prompt_sha256"],
                              baseline.json()["evidence"]["shared_prompt_sha256"])
-        self.assertEqual(self.outputs, ["Graph context\n\n" + PROMPT + DIFF, PROMPT + DIFF])
+        self.assertEqual(self.outputs, [_build_model_prompt(DIFF, "Graph context"), _build_model_prompt(DIFF)])
+        self.assertTrue(self.outputs[0].startswith(PROMPT.strip()))
+        self.assertLess(self.outputs[0].index("Graph context"), self.outputs[0].index("PR DIFF:\n\n" + DIFF))
         self.post.assert_called_once()
+
+    def test_baseline_endpoint_enforces_assembled_prompt_budget(self):
+        application = FastAPI()
+        application.state.review_evaluation = self.evaluation
+        application.include_router(review_evaluation.router)
+        headers = {"Authorization": "Bearer " + TOKEN}
+        tight_limit = len(_build_model_prompt(DIFF).encode()) - 1
+        with TestClient(application) as client, patch(
+            "reviewer.MAX_MODEL_INPUT_BYTES", tight_limit
+        ), patch.multiple(
+            review_evaluation, get_installation_token=lambda _: "fixture",
+            get_current_pr=lambda *_: self.pr, fetch_pr_diff=lambda *_: DIFF,
+        ):
+            response = client.post("/_internal/review-evaluation/baseline/O01/7", headers=headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["status"], "diff_too_large")
+        self.provider.assert_not_called()
 
     def test_parallel_attempts_share_total_cap_across_both_arms(self):
         def attempt(identity):

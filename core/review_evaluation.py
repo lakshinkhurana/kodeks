@@ -180,9 +180,9 @@ def baseline(request: Request, case_id: str, pr_number: int):
     except (httpx.HTTPError, ValueError, RuntimeError):
         return _reply({"status": "github_unavailable"}, 503)
 
-    from reviewer import MAX_MODEL_INPUT_BYTES, PROMPT, _checkpointed_generation, _request_llm_review
+    from reviewer import MAX_MODEL_INPUT_BYTES, _build_model_prompt, _checkpointed_generation, _request_llm_review
 
-    if len((PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
+    if len(_build_model_prompt(diff).encode()) > MAX_MODEL_INPUT_BYTES:
         return _reply({"status": "diff_too_large"}, 409)
     run = _checkpointed_generation(
         evaluation.checkpoint, key,

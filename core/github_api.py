@@ -100,6 +100,31 @@ def fetch_pr_diff(token: str, owner: str, repo: str, pr_number: int) -> str | No
 _MAX_SOURCE_FILE_BYTES = 96 * 1024
 _MAX_SOURCE_FILES = 8
 _SOURCE_DEADLINE_SECONDS = 6
+_BASE_EXCERPT_DEADLINE_SECONDS = 3.0
+
+
+def fetch_base_sources(token, owner, repo, base_sha, paths, *, max_files=2, deadline_seconds=_BASE_EXCERPT_DEADLINE_SECONDS):
+    """Fetch a bounded set of unchanged base-commit Python files under an independent deadline."""
+    if (not token or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha)
+            or max_files <= 0 or deadline_seconds <= 0):
+        return {}
+    targets = [
+        path for path in dict.fromkeys(paths)
+        if isinstance(path, str) and path.endswith(".py") and _safe_path(path)
+    ][:max_files]
+    if not targets:
+        return {}
+    deadline = time.monotonic() + deadline_seconds
+    sources = {}
+    with httpx.Client(follow_redirects=False) as client:
+        for path in targets:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                sources[path] = _read_python(client, token, owner, repo, path, base_sha, deadline)
+            except (httpx.HTTPError, UnicodeError, ValueError):
+                continue
+    return sources
 
 
 def fetch_review_sources(token, owner, repo, base_sha, head_sha, diff):

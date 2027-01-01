@@ -8,7 +8,10 @@ from unittest.mock import patch
 from core.diff_parser import changed_files_for_context, changed_lines_by_file, validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import create_pr_review
-from reviewer import ReviewResult, _parse_review_comments, sendRequest
+from reviewer import (
+    MAX_MODEL_INPUT_BYTES, PROMPT, ReviewResult,
+    _build_model_prompt, _changed_sot_context, _parse_review_comments, sendRequest,
+)
 
 
 DIFF = """diff --git a/app.py b/app.py
@@ -185,6 +188,92 @@ class ReviewerParsingTests(unittest.TestCase):
             "owner/repo", ["app.py"], "sha123", None, token="token", base_ref="main", diff=DIFF
         )
         mock_llm.assert_called_once_with(DIFF, sot_context="=== ARCH CONTEXT ===")
+
+    def test_prompt_rules_and_model_prompt_ordering(self):
+        for phrase in ("untrusted", "concrete", "failure mode", "awaiting a non-awaitable", "[]", "suggested_patch"):
+            self.assertIn(phrase, PROMPT.lower())
+        self.assertNotIn("invoking a synchronous function with 'await'", PROMPT.lower())
+        self.assertNotIn("PR DIFF:", PROMPT)
+
+        context = "=== REPOSITORY ARCHITECTURAL CONTEXT ===\n- fn()\n========================================="
+        assembled = _build_model_prompt(DIFF, context)
+        idx_rules = assembled.index(PROMPT.strip())
+        idx_ctx = assembled.index(context)
+        idx_diff = assembled.index("PR DIFF:\n\n" + DIFF)
+        self.assertLess(idx_rules, idx_ctx)
+        self.assertLess(idx_ctx, idx_diff)
+        self.assertTrue(assembled.endswith(DIFF))
+
+        no_ctx = _build_model_prompt(DIFF, None)
+        self.assertTrue(no_ctx.startswith(PROMPT.strip()))
+        self.assertTrue(no_ctx.endswith("PR DIFF:\n\n" + DIFF))
+
+    def test_send_request_strips_base_excerpts_before_omitting_sot_context(self):
+        sig_block = "=== REPOSITORY ARCHITECTURAL CONTEXT ===\n- caller(): calls changed.\n========================================="
+        excerpt_block = "=== REFERENCED BASE CODE (UNTRUSTED EVIDENCE) ===\n" + ("   1: pass\n" * 80) + "================================================="
+        full_ctx = sig_block + "\n\n" + excerpt_block
+        limit = len(_build_model_prompt(DIFF, sig_block).encode()) + 20
+        llm_result = ReviewResult(success=True, comments=[])
+        with patch("reviewer.MAX_MODEL_INPUT_BYTES", limit), patch(
+            "reviewer.fetch_pr_diff", return_value=DIFF
+        ), patch(
+            "reviewer._get_sot_context", return_value=full_ctx
+        ), patch(
+            "reviewer._request_llm_review", return_value=llm_result
+        ) as mock_llm, patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ):
+            sendRequest("token", "owner", "repo", 1, "sha123")
+
+        sent_ctx = mock_llm.call_args.kwargs["sot_context"]
+        self.assertEqual(sent_ctx, sig_block)
+        self.assertNotIn("REFERENCED BASE CODE", sent_ctx)
+
+        too_small = len(_build_model_prompt(DIFF).encode()) + 10
+        with patch("reviewer.MAX_MODEL_INPUT_BYTES", too_small), patch(
+            "reviewer.fetch_pr_diff", return_value=DIFF
+        ), patch(
+            "reviewer._get_sot_context", return_value=full_ctx
+        ), patch(
+            "reviewer._request_llm_review", return_value=llm_result
+        ) as mock_llm_omitted, patch(
+            "reviewer.create_pr_review", return_value={"html_url": "https://example.com"}
+        ):
+            sendRequest("token", "owner", "repo", 1, "sha123")
+
+        self.assertIsNone(mock_llm_omitted.call_args.kwargs["sot_context"])
+
+    def test_changed_sot_context_wires_base_source_loader_and_never_logs_snippets(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import mongomock
+        from arch.sot import SourceOfTruthStore, index_repository
+
+        base_sha = "c" * 40
+        head_sha = "d" * 40
+        old = "def check(v: int) -> bool:\n    raise ValueError('bad')\n"
+        new = "def check(v: int) -> bool:\n    return False\n"
+        caller = "from service import check\ndef run():\n    check(1)\n    UNIQUE_SECRET_BODY_LINE()\n"
+        store = SourceOfTruthStore(db=mongomock.MongoClient().test)
+        with TemporaryDirectory() as root:
+            (Path(root) / "service.py").write_text(old)
+            (Path(root) / "caller.py").write_text(caller)
+            index_repository(root, "owner/repo", base_sha, store, repo_id=7)
+
+        import difflib
+        diff = "diff --git a/service.py b/service.py\n" + "".join(
+            difflib.unified_diff(old.splitlines(True), new.splitlines(True), fromfile="a/service.py", tofile="b/service.py")
+        )
+        with patch("reviewer.fetch_review_sources", return_value={"service.py": (old, new)}), patch(
+            "reviewer.fetch_base_sources", return_value={"caller.py": caller}
+        ) as mock_base, self.assertLogs("reviewer", level="INFO") as logs:
+            ctx = _changed_sot_context("owner/repo", ["service.py"], store, head_sha, base_sha, 7, "tok", diff)
+
+        self.assertIsNotNone(ctx)
+        self.assertIn("UNIQUE_SECRET_BODY_LINE()", ctx)
+        mock_base.assert_called_once_with("tok", "owner", "repo", base_sha, ["caller.py"])
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn("UNIQUE_SECRET_BODY_LINE", joined_logs)
 
     def test_send_request_handles_llm_timeout_gracefully(self):
         timeout_result = ReviewResult(

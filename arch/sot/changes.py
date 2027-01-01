@@ -16,6 +16,7 @@ class ChangeSet:
     head_definitions: set[str] = field(default_factory=set)
     stale_alias_prefixes: set[str] = field(default_factory=set)
     upstream: dict[str, tuple[str, frozenset[str]]] = field(default_factory=dict)
+    exception_contracts: set[str] = field(default_factory=set)
     downstream: list[tuple[tuple[str,...],str,str,bool]] = field(default_factory=list)
     touched: dict[str, set[int]] = field(default_factory=dict)
     parsed_paths: set[str] = field(default_factory=set)
@@ -133,6 +134,16 @@ def _return_change(before,after,left,right):
     return None
 
 
+def _raise_signatures(nodes):
+    return Counter(_dump(node) for node in nodes if isinstance(node,ast.Raise))
+
+
+def _exception_change(before,after):
+    if _raise_signatures(before)!=_raise_signatures(after):
+        return "exception_contract",frozenset()
+    return None
+
+
 def _predicate_sites(before,after,nodes,sites):
     old=[node.test for node in before if isinstance(node,(ast.If,ast.While,ast.IfExp,ast.Assert))]
     new=[node.test for node in after if isinstance(node,(ast.If,ast.While,ast.IfExp,ast.Assert))]
@@ -217,10 +228,14 @@ def analyze_changes(diff: str, sources: dict[str,tuple[str | None,str | None]]) 
             elif left is not None and right is not None:
                 before_nodes,after_nodes=list(_nodes(left)),list(_nodes(right))
                 old_signature,new_signature=_signature(left),_signature(right)
+                if _exception_change(before_nodes,after_nodes):
+                    changes.exception_contracts.add(identity)
                 if old_signature!=new_signature:
                     changes.upstream[identity]=("signature",_renamed_keywords(left,right,old_signature,new_signature))
                 elif impact:=_return_change(left,right,before_nodes,after_nodes):
                     changes.upstream[identity]=impact
+                elif identity in changes.exception_contracts:
+                    changes.upstream[identity]=("exception_contract",frozenset())
                 _append_calls(changes,_predicate_sites(before_nodes,after_nodes,after_nodes,new_calls),
                               "changed_guard",identity,new_classes)
             _append_calls(changes,removed,"removed_or_modified_call",identity,old_classes)

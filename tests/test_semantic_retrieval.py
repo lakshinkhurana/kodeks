@@ -8,7 +8,7 @@ import httpx
 import mongomock
 
 from arch.sot import SourceOfTruthStore, index_repository
-from arch.sot.retrieval import RetrievalLimits, retrieve_context
+from arch.sot.retrieval import ContextItem, RetrievalLimits, retrieve_context
 from core.github_api import _matches_diff, fetch_review_sources
 
 
@@ -247,3 +247,249 @@ class SourceTests(unittest.TestCase):
         with patch("core.github_api.httpx.Client") as client:
             self.assertEqual(fetch_review_sources("test","owner","repo","a"*40,"b"*40,diff),{})
         client.return_value.__enter__.return_value.stream.assert_not_called()
+
+
+class ExceptionAndExpansionTests(unittest.TestCase):
+    repo="owner/repo"
+    index=RetrievalTests.index
+    retrieve=RetrievalTests.retrieve
+    ids=RetrievalTests.ids
+
+    def test_exception_removal_selects_direct_effect_caller(self):
+        old=(
+            "async def submit_job(item: str) -> bool:\n"
+            "    if not item:\n"
+            "        raise ValueError('empty item')\n"
+            "    return True\n"
+        )
+        new=(
+            "async def submit_job(item: str) -> bool:\n"
+            "    if not item:\n"
+            "        return False\n"
+            "    return True\n"
+        )
+        worker=(
+            "from service import submit_job\n"
+            "async def handle(item: str) -> str:\n"
+            "    await submit_job(item)\n"
+            "    return 'queued'\n"
+        )
+        outer=(
+            "from worker import handle\n"
+            "async def run(item: str) -> str:\n"
+            "    return await handle(item)\n"
+        )
+        self.index({"service.py":old,"worker.py":worker,"outer.py":outer})
+        result=self.retrieve("service.py",old,new)
+        items={item.symbol_id:item for item in result.items}
+        self.assertIn("worker.handle",items)
+        self.assertEqual(items["worker.handle"].reason,"exception_contract")
+        self.assertEqual(items["worker.handle"].call_line,3)
+        self.assertNotIn("outer.run",items)
+        doc_old="async def submit_job(item: str) -> bool:\n    \"\"\"Before.\"\"\"\n    if not item:\n        raise ValueError('empty item')\n    return True\n"
+        self.index({"service.py":doc_old,"worker.py":worker,"outer.py":outer})
+        self.assertFalse(self.retrieve("service.py",doc_old,doc_old.replace("Before","After")).text)
+
+    def test_exception_removal_with_unchanged_return_value_still_selects_direct_caller(self):
+        old=(
+            "def verify_token(token: str) -> None:\n"
+            "    if not token:\n"
+            "        raise RuntimeError('missing')\n"
+            "    return None\n"
+        )
+        new=(
+            "def verify_token(token: str) -> None:\n"
+            "    if not token:\n"
+            "        return None\n"
+            "    return None\n"
+        )
+        caller=(
+            "from service import verify_token\n"
+            "def endpoint(token: str) -> str:\n"
+            "    verify_token(token)\n"
+            "    return 'ok'\n"
+        )
+        self.index({"service.py":old,"caller.py":caller})
+        items={item.symbol_id:item for item in self.retrieve("service.py",old,new).items}
+        self.assertIn("caller.endpoint",items)
+        self.assertEqual(items["caller.endpoint"].reason,"exception_contract")
+
+    def test_return_change_without_exception_change_still_filters_effect_caller(self):
+        old="def compute(x: int) -> int:\n    if x < 0:\n        raise ValueError('neg')\n    return x\n"
+        new="def compute(x: int) -> str:\n    if x < 0:\n        raise ValueError('neg')\n    return str(x)\n"
+        caller="from service import compute\ndef use(x: int) -> None:\n    compute(x)\n"
+        self.index({"service.py":old,"caller.py":caller})
+        self.assertEqual(self.retrieve("service.py",old,new).items,())
+
+    def test_source_expansion_short_body_long_call_window_and_untrusted_boundary(self):
+        old="async def charge(x: int) -> bool:\n    raise ValueError('fail')\n"
+        new="async def charge(x: int) -> bool:\n    return False\n"
+        short_caller=(
+            "from service import charge\n"
+            "async def short_flow(x: int) -> str:\n"
+            "    await charge(x)\n"
+            "    return 'short_done'\n"
+        )
+        long_lines=[
+            "from service import charge",
+            "async def long_flow(x: int) -> str:",
+            "    step_one = x + 1",
+        ]+[f"    pad_{i} = {i}" for i in range(1,16)]+[
+            "    await charge(step_one)",
+            "    mark_paid(step_one)",
+        ]+[f"    tail_unrelated_{i} = {i}" for i in range(1,22)]+[
+            "    return 'long_done'",
+        ]
+        long_caller="\n".join(long_lines)+"\n"
+        self.index({"service.py":old,"short.py":short_caller,"long.py":long_caller})
+        calls=[]
+        def loader(paths):
+            calls.append(list(paths))
+            return {"short.py":short_caller,"long.py":long_caller}
+
+        signatures_only=self.retrieve("service.py",old,new)
+        self.assertNotIn("REFERENCED BASE CODE",signatures_only.text)
+
+        expanded=self.retrieve("service.py",old,new,source_loader=loader)
+        self.assertEqual(len(calls),1)
+        self.assertCountEqual(calls[0],["short.py","long.py"])
+        self.assertIn("UNTRUSTED",expanded.text)
+        self.assertIn("base",expanded.text)
+        self.assertIn("   3:     await charge(x)",expanded.text)
+        self.assertIn("mark_paid(step_one)",expanded.text)
+        self.assertNotIn("tail_unrelated_18",expanded.text)
+        self.assertTrue(any("long.py:" in line for line in expanded.text.splitlines()))
+
+    def test_source_expansion_dedups_caps_reuses_unchanged_and_never_exposes_edited(self):
+        old="def check(v: int) -> bool:\n    raise ValueError('bad')\n"
+        new="def check(v: int) -> bool:\n    return False\n"
+        shared="def noop():\n    return 1\n"
+        files={"service.py":old,"edited.py":"from service import check\ndef ed():\n    check(1)\n"}
+        for name in ("u1","u2","u3","u4"):
+            files[f"{name}.py"]=f"from service import check\ndef fn_{name}():\n    check(1)\n    after_{name}()\n"
+        self.index(files)
+        calls=[]
+        def loader(paths):
+            calls.append(list(paths))
+            return {p:files[p] for p in paths}
+
+        edited_new="from service import check\ndef ed():\n    check(2)\n"
+        result=retrieve_context(
+            self.repo,["service.py","edited.py"],self.store,"base",
+            diff=file_diff("service.py",old,new)+file_diff("edited.py",files["edited.py"],edited_new),
+            sources={
+                "service.py":(old,new),
+                "edited.py":(files["edited.py"],edited_new),
+                "u1.py":(files["u1.py"],files["u1.py"]),
+                "extra.py":(shared,None),
+            },
+            source_loader=loader,
+        )
+        requested=[p for batch in calls for p in batch]
+        self.assertNotIn("service.py",requested)
+        self.assertNotIn("edited.py",requested)
+        self.assertNotIn("u1.py",requested)
+        self.assertEqual(len(requested),len(set(requested)))
+        self.assertLessEqual(len(requested)+1,2)
+        self.assertIn("after_u1()",result.text)
+        self.assertNotIn("edited.py:1-",result.text)
+        self.assertNotIn("def ed():",result.text)
+
+    def test_source_expansion_fallbacks_on_error_budget_and_bad_lines(self):
+        old="def check(v: int) -> bool:\n    raise ValueError('bad')\n"
+        new="def check(v: int) -> bool:\n    return False\n"
+        caller="from service import check\ndef run():\n    check(1)\n    follow_up()\n"
+        self.index({"service.py":old,"caller.py":caller})
+
+        def failing_loader(paths):
+            raise RuntimeError("network down")
+
+        fallback=self.retrieve("service.py",old,new,source_loader=failing_loader)
+        self.assertIn("caller.run",fallback.text)
+        self.assertNotIn("follow_up()",fallback.text)
+
+        zero_budget=self.retrieve("service.py",old,new,
+                                  limits=RetrievalLimits(excerpt_bytes=0),
+                                  source_loader=lambda paths:{"caller.py":caller})
+        self.assertNotIn("follow_up()",zero_budget.text)
+
+        long_caller="from service import check\ndef run():\n    check(1)\n    follow_up()\n    extra_tail()\n"
+        self.index({"service.py":old,"caller.py":long_caller})
+        tight=self.retrieve("service.py",old,new,
+                            limits=RetrievalLimits(excerpt_bytes=215),
+                            source_loader=lambda paths:{"caller.py":long_caller})
+        self.assertIn("check(1)",tight.text)
+        self.assertIn("# ... (clipped)",tight.text)
+        self.assertNotIn("extra_tail()",tight.text)
+
+        too_small=self.retrieve("service.py",old,new,
+                                limits=RetrievalLimits(excerpt_bytes=120),
+                                source_loader=lambda paths:{"caller.py":caller})
+        self.assertEqual(too_small.text,fallback.text)
+
+        short_stale=self.retrieve("service.py",old,new,source_loader=lambda paths:{"caller.py":"only line 1\n"})
+        self.assertEqual(short_stale.text,fallback.text)
+
+        unanchored=self.retrieve("service.py",old,new,
+                                 limits=RetrievalLimits(excerpt_bytes=165),
+                                 source_loader=lambda paths:{"caller.py":long_caller})
+        self.assertEqual(unanchored.text,fallback.text)
+
+    def test_exception_and_return_or_signature_change_preserves_traversal(self):
+        old_fn=(
+            "def fetch_info(flag: bool) -> dict:\n"
+            "    if not flag:\n"
+            "        raise ValueError('bad')\n"
+            "    return {'keep': 1, 'old_k': 2}\n"
+        )
+        new_fn=(
+            "def fetch_info(flag: bool) -> dict:\n"
+            "    if not flag:\n"
+            "        return {'keep': 0}\n"
+            "    return {'keep': 1, 'keep2': 2}\n"
+        )
+        proxy="from service import fetch_info\ndef forwarder(f: bool):\n    return fetch_info(f)\n"
+        outer="from proxy import forwarder\ndef consumer(f: bool):\n    return forwarder(f)['old_k']\n"
+        naked="from service import fetch_info\ndef fire_and_forget(f: bool) -> None:\n    fetch_info(f)\n"
+        self.index({"service.py":old_fn,"proxy.py":proxy,"outer.py":outer,"naked.py":naked})
+        items={item.symbol_id:item for item in self.retrieve("service.py",old_fn,new_fn).items}
+        self.assertIn("proxy.forwarder",items)
+        self.assertIn("outer.consumer",items)
+        self.assertEqual(items["outer.consumer"].reason,"propagated_return")
+        self.assertIn("naked.fire_and_forget",items)
+        self.assertEqual(items["naked.fire_and_forget"].reason,"exception_contract")
+
+        old_dict="def load_map(flag: bool) -> dict:\n    if not flag:\n        raise ValueError('bad')\n    return {'keep': 1, 'old_k': 2}\n"
+        new_dict="def load_map(flag: bool) -> dict:\n    return {'keep': 1, 'old_k': 3}\n"
+        p_dict="from service import load_map\ndef wrap(f: bool):\n    return load_map(f)\n"
+        o_dict="from proxy import wrap\ndef read(f: bool):\n    return wrap(f)['old_k']\n"
+        n_dict="from service import load_map\ndef ping(f: bool) -> None:\n    load_map(f)\n"
+        self.index({"service.py":old_dict,"proxy.py":p_dict,"outer.py":o_dict,"naked.py":n_dict})
+        dict_items={item.symbol_id:item for item in self.retrieve("service.py",old_dict,new_dict).items}
+        self.assertEqual(dict_items["outer.read"].reason,"return_keys")
+        self.assertEqual(dict_items["naked.ping"].reason,"exception_contract")
+
+        old_sig="def send(token: str) -> None:\n    raise ValueError('x')\n"
+        new_sig="def send(auth_token: str) -> None:\n    return None\n"
+        pos_caller="from service import send\ndef call_pos():\n    send('t')\n"
+        kw_caller="from service import send\ndef call_kw():\n    send(token='t')\n"
+        self.index({"service.py":old_sig,"pos.py":pos_caller,"kw.py":kw_caller})
+        sig_items={item.symbol_id:item for item in self.retrieve("service.py",old_sig,new_sig).items}
+        self.assertIn("kw.call_kw",sig_items)
+        self.assertEqual(sig_items["kw.call_kw"].reason,"removed_keyword")
+        self.assertIn("pos.call_pos",sig_items)
+        self.assertEqual(sig_items["pos.call_pos"].reason,"exception_contract")
+
+    def test_source_expansion_gates_to_strong_evidence_and_skips_added_calls_and_guards(self):
+        old_callee="def leaf(x):\n    return x\n"
+        old_caller="from callee import leaf\ndef caller(x):\n    if x > 0:\n        return leaf(x)\n    return 0\n"
+        new_caller="from callee import leaf\ndef caller(x):\n    if x > 1:\n        return leaf(x + 1)\n    return 0\n"
+        self.index({"callee.py":old_callee,"caller.py":old_caller})
+        loader_calls=[]
+        def loader(paths):
+            loader_calls.append(list(paths))
+            return {"callee.py":old_callee}
+        res=self.retrieve("caller.py",old_caller,new_caller,source_loader=loader)
+        self.assertIn("callee.leaf",self.ids(res))
+        self.assertEqual(loader_calls,[])
+        self.assertNotIn("REFERENCED BASE CODE",res.text)
