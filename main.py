@@ -14,6 +14,9 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pymongo.errors import PyMongoError
 from starlette.requests import ClientDisconnect
+from core.review_evaluation import ReviewEvaluation, router as review_evaluation_router
+from core.eval_ledger import EvaluationBudgetDenied
+from core.review_checkpoint import CheckpointUnavailable
 
 from reviewer import process_pull_request_review
 from core.review_queue import ReviewQueue
@@ -41,8 +44,29 @@ async def lifespan(app: FastAPI):
         logger.info("Using durable MongoDB review queue")
     else:
         logger.warning("Using in-memory review queue (two workers, 100 pending); jobs do not survive restarts")
+    evaluation_durable = None
+    try:
+        if os.getenv("KODEKS_EVAL_CONFIG", "").strip():
+            if durable is None:
+                raise RuntimeError("The paired evaluation requires the durable review database")
+            evaluation_durable = await to_thread.run_sync(
+                lambda: MongoReviewQueue(uri, collection_name="review_evaluation_jobs")
+            )
+        app.state.review_evaluation = ReviewEvaluation.configured(evaluation_durable)
+    except (RuntimeError, PyMongoError, EvaluationBudgetDenied, CheckpointUnavailable):
+        for queue in (evaluation_durable, durable):
+            if queue is not None:
+                await to_thread.run_sync(queue.close)
+        raise
     app.state.review_queue = ReviewQueue(durable)
-    app.state.review_queue.start()
+    app.state.evaluation_queue = (
+        ReviewQueue(evaluation_durable, app.state.review_evaluation) if evaluation_durable else None
+    )
+    queues = [app.state.review_queue]
+    if app.state.evaluation_queue is not None:
+        queues.append(app.state.evaluation_queue)
+    for queue in queues:
+        queue.start()
     recovery = asyncio.create_task(review_sync.recovery_loop()) if review_sync.configured() else None
     try:
         yield
@@ -50,13 +74,14 @@ async def lifespan(app: FastAPI):
         if recovery:
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
-        await app.state.review_queue.stop()
+        await asyncio.gather(*(queue.stop() for queue in queues))
 
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(dashboard_api)
 app.include_router(dashboard_graph)
+app.include_router(review_evaluation_router)
 
 
 @app.exception_handler(DatabaseConnectionError)
@@ -450,6 +475,8 @@ async def webhook(request: Request):
         logger.warning("Webhook is missing required pull-request metadata")
         return {"status": "ignored"}
 
+    if _evaluation_repository(request, full_name):
+        return JSONResponse({"status": "unavailable"}, status_code=503)
     return await _dispatch_pull_request(
         request.app.state.review_queue,
         installation_id,
@@ -462,7 +489,13 @@ async def webhook(request: Request):
     )
 
 
+def _evaluation_repository(request, repository):
+    evaluation = getattr(request.app.state, "review_evaluation", None)
+    return evaluation is not None and evaluation.in_repository(repository)
+
+
 @app.post("/webhook/relay", status_code=202)
+@app.post("/webhook/relay/evaluation", status_code=202, include_in_schema=False)
 async def webhook_relay(request: Request):
     secret = _relay_secret()
     if secret is None:
@@ -486,6 +519,14 @@ async def webhook_relay(request: Request):
         return JSONResponse({"status": "invalid_payload"}, status_code=400)
 
     event, delivery, args = validated
+    evaluation_ingress = request.url.path == "/webhook/relay/evaluation"
+    if evaluation_ingress:
+        if event != "pull_request" or not _evaluation_repository(request, args[1]):
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        queue = getattr(request.app.state, "evaluation_queue", None)
+        return await _dispatch_pull_request(queue, *args, require_durable=True)
+    if event == "pull_request" and _evaluation_repository(request, args[1]):
+        return JSONResponse({"status": "unavailable"}, status_code=503)
     queue = getattr(request.app.state, "review_queue", None)
     if event == "ping":
         if queue is None or not queue.durable or queue.stopping:

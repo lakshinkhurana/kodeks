@@ -33,6 +33,7 @@ class SymbolFact:
     decorators: list[str] = field(default_factory=list)
     is_async: bool = False
     provenance: Provenance = field(default_factory=lambda: Provenance(source="ast", verified=True))
+    aliases: list[str] = field(default_factory=list)
 
 
 @dataclass

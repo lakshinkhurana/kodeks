@@ -10,8 +10,9 @@ logger = logging.getLogger(__name__)
 
 
 class ReviewQueue:
-    def __init__(self, durable=None):
+    def __init__(self, durable=None, evaluation=None):
         self.durable = durable
+        self.evaluation = evaluation
         self.queue = asyncio.Queue(maxsize=100)
         self.active = set()
         self.recent = OrderedDict()
@@ -102,6 +103,7 @@ class ReviewQueue:
             process = partial(
                 process_pull_request_review, *args, repo_id=repo_id, retry_transient=True,
                 can_publish=partial(self.durable.renew, job),
+                checkpoint=self.durable.checkpoint, evaluation=self.evaluation,
             )
             try:
                 result = await to_thread.run_sync(process, abandon_on_cancel=True)

@@ -3,24 +3,31 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import httpx
 from dotenv import load_dotenv
+from pymongo.errors import PyMongoError
 
 load_dotenv()
 
-from core.diff_parser import validate_review_comments
+from core.diff_parser import partition_review_comments, validate_review_comments
 from core.emailer import resolve_notification_email, send_review_email
 from core.github_api import (
-    DiffLimitExceeded, create_pr_review, fetch_pr_diff, find_review, get_pr_base, get_pr_base_sha,
+    DiffLimitExceeded, create_pr_review, fetch_pr_diff, fetch_review_sources, find_review, get_default_branch,
+    get_current_pr, get_pr_base, get_pr_base_sha,
     is_current_branch_head, is_transient_api_error, post_pr_comment,
 )
 from core.github_auth import get_installation_token
 from core.dashboard_store import SEVERITIES, record_published_review
 from core import review_sync
+from core.eval_ledger import EvaluationBudgetDenied, EvaluationBudgetUnavailable
+from core.review_checkpoint import CheckpointUnavailable
+from core.review_evaluation import checkpoint_key
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +74,8 @@ class ReviewResult:
     timed_out: bool = False
     retry_after: float | None = None
     skipped: bool = False
+    evidence: dict[str, object] = field(default_factory=dict)
+    context_state: str = "diff_only"
 
 
 
@@ -120,7 +129,7 @@ def _parse_review_comments(review_text: str) -> list[dict[str, object]]:
     return parsed
 
 
-def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResult:
+def _request_llm_review(diff: str, sot_context: str | None = None, *, reserve=None) -> ReviewResult:
     if not URL or not API_KEY:
         logger.error("LLM request cannot be sent because URL or AI_AGENT_KEY is missing")
         return ReviewResult(success=False, error="LLM configuration is missing")
@@ -131,6 +140,8 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
     full_prompt += diff
 
     payload = {"contents": [{"role": "user", "parts": [{"text": full_prompt}]}]}
+    ordinal = reserve() if reserve is not None else None
+    started = time.monotonic()
     try:
         response = httpx.post(
             URL,
@@ -163,7 +174,8 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
         )
 
     try:
-        review_text = _extract_review_text(response.json())
+        data = response.json()
+        review_text = _extract_review_text(data)
         comments = _parse_review_comments(review_text)
     except LLMResponseError as exc:
         logger.warning("Invalid LLM review: %s", exc)
@@ -180,13 +192,89 @@ def _request_llm_review(diff: str, sot_context: str | None = None) -> ReviewResu
             status_code=response.status_code,
         )
 
+    evidence = {}
+    if ordinal is not None:
+        evidence = {
+            "attempt": ordinal,
+            "request_ms": round((time.monotonic() - started) * 1000),
+            "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
+            "shared_prompt_sha256": hashlib.sha256((PROMPT + diff).encode()).hexdigest(),
+            "context_sha256": hashlib.sha256(sot_context.encode()).hexdigest() if sot_context else None,
+        }
+        model = data.get("modelVersion")
+        if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9_./@-]{1,125}", model):
+            evidence["model_version"] = model
+        usage = data.get("usageMetadata")
+        if isinstance(usage, dict):
+            evidence["usage"] = {
+                name: usage[name] for name in (
+                    "promptTokenCount", "candidatesTokenCount", "totalTokenCount", "thoughtsTokenCount"
+                ) if type(usage.get(name)) is int and 0 <= usage[name] <= 2**31
+            }
     return ReviewResult(
         success=True,
         response=review_text,
         status_code=response.status_code,
         raw_response=response.text,
         comments=comments,
+        evidence=evidence,
+        context_state="graph" if sot_context else "diff_only",
     )
+
+
+def _restore_checkpoint(data):
+    return ReviewResult(
+        success=True, comments=data["comments"], evidence=data["metadata"]["evidence"],
+        context_state=data["metadata"]["context_state"],
+    )
+
+
+def _checkpoint_payload(result, diff):
+    metadata = {"evidence": result.evidence, "context_state": result.context_state}
+    if result.evidence and diff is not None:
+        published = []
+        partition_review_comments(result.comments, diff, published=published)
+        placements = {id(finding): "inline" if inline else "general" for finding, inline in published}
+        metadata["placement"] = [placements.get(id(finding), "discarded") for finding in result.comments]
+    return {"comments": result.comments, "metadata": metadata}
+
+
+def _checkpointed_generation(checkpoint, key, generate=None, *, diff=None, strict=True, prepare=None):
+    if checkpoint is None:
+        if prepare is not None:
+            generate = prepare()
+        return generate()
+    try:
+        cached = checkpoint.load(key)
+        if cached is not None:
+            return _restore_checkpoint(cached)
+        if prepare is not None:
+            generate = prepare()
+        if not strict:
+            result = generate()
+            if result.success:
+                return _restore_checkpoint(checkpoint.save_ready(key, _checkpoint_payload(result, diff)))
+            return result
+        owner = checkpoint.acquire(key)
+        if owner is None:
+            return ReviewResult(success=False, error="Review inference outcome is pending", retryable=True)
+        try:
+            result = generate()
+        except EvaluationBudgetDenied as exc:
+            checkpoint.release(key, owner)
+            return ReviewResult(
+                success=False, error="Evaluation request budget unavailable",
+                retryable=isinstance(exc, EvaluationBudgetUnavailable),
+            )
+        if result.success:
+            checkpoint.save(key, owner, _checkpoint_payload(result, diff))
+        else:
+            checkpoint.release(key, owner)
+        return result
+    except CheckpointUnavailable:
+        return ReviewResult(success=False, error="Review inference checkpoint unavailable", retryable=True)
+    except (KeyError, TypeError, ValueError):
+        return ReviewResult(success=False, error="Review inference checkpoint rejected the result")
 
 
 def _resolve_local_repo_path(repo_name: str) -> Path | None:
@@ -229,6 +317,46 @@ def _sot_lock(repository: str):
     return _sot_locks[hash(repository.lower()) % len(_sot_locks)]
 
 
+def _changed_sot_context(repository,changed_files,store,head_sha,base_sha,repo_id,token,diff):
+    from arch.sot import index_remote_repository_tarball
+    from arch.sot.indexer import index_local_repository_commit
+    from arch.sot.retrieval import retrieve_context
+
+    snapshot=store.get_snapshot(repository,base_sha,repo_id=repo_id)
+    if base_sha is None:
+        # A live PR supplies the validated base. Keep legacy callers bound to their known snapshot.
+        if snapshot is None:
+            return None
+        base_sha=snapshot.commit_sha
+    owner,repo=repository.split("/",1)
+    if snapshot is None or (snapshot.generation is None and token):
+        local=_resolve_local_repo_path(repo)
+        activate=False
+        guard=None
+        if token and store.get_snapshot(repository,repo_id=repo_id) is None:
+            default=get_default_branch(token,owner,repo)
+            if default and is_current_branch_head(token,owner,repo,default,base_sha):
+                activate=True
+                guard=lambda:is_current_branch_head(token,owner,repo,default,base_sha)
+        options={"commit_sha":base_sha,"store":store,"repo_id":repo_id,
+                 "activate":activate,"activation_allowed":guard}
+        if token:
+            index_remote_repository_tarball(token,owner,repo,**options)
+        elif local and _get_git_head_sha(local)==base_sha:
+            index_local_repository_commit(local,repository,**options)
+        snapshot=store.get_snapshot(repository,base_sha,repo_id=repo_id)
+        if snapshot is None:
+            return None
+
+    sources=fetch_review_sources(token,owner,repo,base_sha,head_sha,diff) if token else {}
+    result=retrieve_context(repository,changed_files,store,base_sha,diff=diff,sources=sources,
+                            repo_id=repo_id,snapshot=snapshot)
+    if result.text:
+        logger.info("SOT enriched review for %s @ %s using base SOT (len=%d)",
+                    repository,head_sha[:7],len(result.text))
+    return result.text
+
+
 def _get_sot_context_unlocked(
     repository: str,
     changed_files: list[str],
@@ -249,6 +377,8 @@ def _get_sot_context_unlocked(
             index_repository,
         )
         store = sot_store or get_default_store(repository)
+        if diff is not None:
+            return _changed_sot_context(repository,changed_files,store,pr_head_sha,base_sha,repo_id,token,diff)
 
         version_sha = store.get_commit_sha(repository)
         if (base_sha is not None and version_sha == base_sha) or (base_sha is None and store.has_symbols(repository)):
@@ -316,14 +446,17 @@ def process_push_indexing(
             if default_branch and not is_current_branch_head(token, owner, repo, default_branch, commit_sha):
                 logger.info("Skipping superseded or unavailable branch head for %s", repository)
                 return
-            from arch.sot import get_default_store, index_remote_repository_tarball, index_repository
+            from arch.sot import get_default_store, index_remote_repository_tarball
+            from arch.sot.indexer import index_local_repository_commit
             store = get_default_store(repository)
             local_repo_dir = _resolve_local_repo_path(repo)
+            guard=(lambda: is_current_branch_head(token,owner,repo,default_branch,commit_sha)) if default_branch else None
+            options={"commit_sha":commit_sha,"store":store,"repo_id":repo_id,"activation_allowed":guard}
             if local_repo_dir and _get_git_head_sha(local_repo_dir) == commit_sha:
-                index_repository(local_repo_dir, repository, commit_sha=commit_sha, store=store, repo_id=repo_id)
+                index_local_repository_commit(local_repo_dir,repository,**options)
             else:
                 token = token or get_installation_token(installation_id)
-                index_remote_repository_tarball(token, owner, repo, commit_sha=commit_sha, store=store, repo_id=repo_id)
+                index_remote_repository_tarball(token,owner,repo,**options)
             logger.info("Successfully updated SOT for %s @ %s on push", repository, commit_sha[:7])
     except Exception as exc:
         response = getattr(exc, "response", None) if isinstance(exc, httpx.HTTPStatusError) else None
@@ -353,11 +486,32 @@ def sendRequest(
     can_publish=None,
     repo_id: int | None = None,
     installation_id: int | None = None,
+    checkpoint=None,
+    evaluation=None,
 ) -> ReviewResult:
     """Generate, validate, post, and notify about an automated PR review."""
     sync_enabled = installation_id is not None and review_sync.configured()
+    repository = f"{owner}/{repo}"
+    case_id = None
     base_sha = None
-    if check_current and sync_enabled and not repo_id:
+    if evaluation is not None and evaluation.in_repository(repository):
+        pr = get_current_pr(token, owner, repo, pr_number, head_sha)
+        if not pr:
+            return ReviewResult(success=False, error="Evaluation PR is stale or closed", skipped=True)
+        if evaluation.is_reserved(pr, head_sha):
+            try:
+                case_id = evaluation.check_pr(pr, head_sha, installation_id)
+            except EvaluationBudgetDenied:
+                return ReviewResult(success=False, error="PR does not match the frozen evaluation", skipped=True)
+            if checkpoint is None:
+                return ReviewResult(success=False, error="Evaluation checkpoint unavailable", retryable=True)
+            checkpoint = evaluation.checkpoint
+        base = pr["base"]
+        base_sha = base["sha"]
+        repo_id = (base.get("repo") or {}).get("id")
+        if sync_enabled and not repo_id:
+            return ReviewResult(success=False, error="Missing GitHub repository ID", retryable=True)
+    elif check_current and sync_enabled and not repo_id:
         # Jobs queued before repository IDs were recorded still carry the PR number.
         base = get_pr_base(token, owner, repo, pr_number, head_sha)
         if base:
@@ -398,8 +552,8 @@ def sendRequest(
     if not skipped and diff and len((PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
         skipped = "Review skipped because the PR diff exceeds the model input budget."
     if skipped:
-        if publish_allowed():
-            if create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped + marker) is None:
+        if case_id is None and publish_allowed():
+            if create_pr_review(token, owner, repo, pr_number, head_sha, [], body=skipped) is None:
                 return ReviewResult(success=False, error="GitHub rejected the skipped-review notice")
         return ReviewResult(success=False, error=skipped, skipped=True)
     if diff is None:
@@ -407,24 +561,56 @@ def sendRequest(
     if not diff.strip():
         return ReviewResult(success=False, error="No diff to be evaluated", skipped=True)
 
-    repository = f"{owner}/{repo}"
-    sot_context = ""
+    reserve = None
+    key = checkpoint_key("review", repository.lower(), pr_number, base_sha, head_sha)
+    if case_id is not None:
+        try:
+            evaluation.check_diff(case_id, diff)
+        except EvaluationBudgetDenied:
+            return ReviewResult(success=False, error="Diff does not match the frozen evaluation", skipped=True)
+        key = evaluation.key(case_id, "kodeks", pr_number)
+        def reserve():
+            return evaluation.ledger.reserve(case_id, "kodeks")
 
-    from core.diff_parser import changed_files_for_context, partition_review_comments
-    changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
-    if changed_files:
-        base_version = {"base_sha": base_sha} if base_sha else {}
-        if repo_id is not None:
-            base_version["repo_id"] = repo_id
-        sot_context = _get_sot_context(
-            repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff, **base_version
-        )
+    from core.diff_parser import changed_files_for_context
 
-    omitted_context = sot_context and len((sot_context + "\n\n" + PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES
-    if omitted_context:
-        sot_context = None
-    result = _request_llm_review(diff, sot_context=sot_context)
+    def prepare():
+        sot_context = ""
+        changed_files = [path for path in changed_files_for_context(diff) if path.endswith(".py")]
+        if changed_files:
+            base_version = {"base_sha": base_sha} if base_sha else {}
+            if repo_id is not None:
+                base_version["repo_id"] = repo_id
+            sot_context = _get_sot_context(
+                repository, changed_files, head_sha, sot_store, token=token, base_ref=base_ref, diff=diff, **base_version
+            )
+        if sot_context and len((sot_context + "\n\n" + PROMPT + diff).encode()) > MAX_MODEL_INPUT_BYTES:
+            context_state, sot_context = "omitted", None
+        elif sot_context is None:
+            context_state = "unavailable"
+        else:
+            context_state = "graph" if sot_context else "no_match"
+        def generate():
+            try:
+                if can_publish is not None and not can_publish():
+                    return ReviewResult(success=False, error="Durable review lease unavailable", retryable=True)
+                if case_id is not None and not current():
+                    return ReviewResult(success=False, error="Evaluation PR has changed", skipped=True)
+            except (httpx.HTTPError, PyMongoError, ValueError):
+                return ReviewResult(success=False, error="Could not verify the current review before inference", retryable=True)
+            if reserve is None:
+                result = _request_llm_review(diff, sot_context=sot_context)
+            else:
+                result = _request_llm_review(diff, sot_context=sot_context, reserve=reserve)
+            result.context_state = context_state
+            return result
+
+        return generate
+
+    result = _checkpointed_generation(checkpoint, key, diff=diff, strict=case_id is not None, prepare=prepare)
     if retry_transient and result.retryable:
+        return result
+    if result.skipped or (case_id is not None and not result.success):
         return result
     if not publish_allowed():
         return ReviewResult(success=False, error="PR head is stale, closed, or unavailable", skipped=True)
@@ -436,7 +622,7 @@ def sendRequest(
             )
             review = create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=TIMEOUT_REVIEW_BODY + marker,
+                body=TIMEOUT_REVIEW_BODY,
                 event="COMMENT",
             )
             if review is None and not retry_transient and publish_allowed():
@@ -446,7 +632,7 @@ def sendRequest(
         else:
             create_pr_review(
                 token, owner, repo, pr_number, head_sha, [],
-                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}" + marker,
+                body=f"⚠️ **Kodeks Review Incomplete:** {result.error}",
                 event="COMMENT",
             )
         return result
@@ -455,31 +641,35 @@ def sendRequest(
     valid_comments, general_findings = partition_review_comments(result.comments, diff, published=published)
 
     body = "### Kodeks Automated Review\n\n"
-    if omitted_context:
+    if result.context_state == "omitted":
         body += "Repository context exceeded the input budget. This review used the PR diff only.\n\n"
-    elif sot_context is None:
+    elif result.context_state == "unavailable":
         body += "Repository context was unavailable. This review used the PR diff only.\n\n"
-    elif not sot_context:
+    elif result.context_state != "graph":
         body += "No matching Python repository context was found. This review used the PR diff only.\n\n"
     if general_findings:
         body += "#### ⚠️ Cross-File & Contract Impact:\n" + "\n".join(f"- {f}" for f in general_findings) + "\n\n"
     event = "COMMENT"
     if not result.comments:
         body += "No issues identified in the automated review."
-        if sot_context and os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
+        if result.context_state == "graph" and os.getenv("KODEKS_ALLOW_BOT_APPROVALS", "").lower() == "true":
             event = "APPROVE"
 
     pending = None
     if sync_enabled and repo_id:
         try:
-            pending = review_sync.stage_review(installation_id, repo_id, repository, pr_number, head_sha, published)
+            pending = review_sync.stage_review(
+                installation_id, repo_id, repository, pr_number, head_sha, published,
+                checkpoint_key=key if checkpoint is not None else None,
+            )
         except Exception as exc:
             logger.warning("Could not stage review for %s (%s)", repository, type(exc).__name__)
             return ReviewResult(success=False, error="Dashboard storage unavailable", retryable=True)
         marker += "\n\n" + pending["marker"]
 
     review = create_pr_review(
-        token, owner, repo, pr_number, head_sha, valid_comments, body=body + marker, event=event
+        token, owner, repo, pr_number, head_sha, valid_comments, body=body + marker, event=event,
+        retry_transient=retry_transient,
     )
     if review is None:
         return ReviewResult(
@@ -518,6 +708,8 @@ def process_pull_request_review(
     *,
     retry_transient: bool = False,
     can_publish=None,
+    checkpoint=None,
+    evaluation=None,
 ) -> ReviewResult:
     """Background entry point for a webhook-triggered pull-request review."""
     try:
@@ -535,14 +727,18 @@ def process_pull_request_review(
         result = sendRequest(
             token, owner, repo, pr_number, head_sha, recipient, base_ref=base_ref, check_current=True,
             retry_transient=retry_transient, can_publish=can_publish, repo_id=repo_id, installation_id=installation_id,
+            checkpoint=checkpoint, evaluation=evaluation,
         )
     except httpx.HTTPError as exc:
         logger.warning("GitHub review preparation failed for %s/%s PR #%s (%s)", owner, repo, pr_number, type(exc).__name__)
         return ReviewResult(success=False, error="GitHub review preparation failed",
                             retryable=is_transient_api_error(exc))
+    except ValueError:
+        return ReviewResult(success=False, error="Invalid data received while preparing the review", retryable=True)
     except Exception as exc:
-        logger.exception("Unhandled error processing review for %s/%s PR #%s: %s", owner, repo, pr_number, exc)
-        return ReviewResult(success=False, error=f"Unexpected error: {exc}")
+        logger.error("Unhandled error processing review for %s/%s PR #%s (%s)",
+                     owner, repo, pr_number, type(exc).__name__)
+        return ReviewResult(success=False, error="Unexpected review processing error")
 
     if result.success:
         logger.info(

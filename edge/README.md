@@ -8,6 +8,8 @@ The Cloudflare Worker exposes `POST /webhook` for GitHub App deliveries, `GET /h
 
 The Cloudflare Queues consumer generates a fresh signature with `KODEKS_RELAY_SECRET` and sends the compact metadata via `POST` to Render FastAPI at `https://kodeks-api-fr0d.onrender.com/webhook/relay`. FastAPI `/webhook/relay` requires durable MongoDB (`KODEKS_QUEUE_MONGODB_URI`) for `pull_request` jobs and verified `ping` checks, while default-branch `push` handling is best-effort in-memory.
 
+When optional `KODEKS_EVAL_REPOSITORY` (`owner/repo`, compared case-insensitively) is configured on the Worker, outgoing queue deliveries for `pull_request` events matching that repository are sent via `POST` to `${origin}/webhook/relay/evaluation` (with the origin derived strictly from the validated `RELAY_URL`, never from webhook payloads or headers) using the same JSON envelope, fresh `sent_at`, `KODEKS_RELAY_SECRET` HMAC signature, timeout, and retry policy. There is **no fallback** to `/webhook/relay`: if `/webhook/relay/evaluation` fails, times out, or returns `404` after a rollback, the queue retries via `kodeks-webhooks` (and dead-letters to `kodeks-webhooks-failed` after 36 retries). Ordinary repositories' `pull_request` events, all `push` events (including on `KODEKS_EVAL_REPOSITORY`), and `ping` events remain routed to `RELAY_URL` (`/webhook/relay`).
+
 Keep secret boundaries separated across systems.
 
 * **Worker `GITHUB_WEBHOOK_SECRET`** is a new HMAC secret independent of Render's existing `GITHUB_WEBHOOK_SECRET`. Share it with the GitHub App only at cutover.
@@ -40,7 +42,7 @@ npx wrangler@4.176.0 queues create kodeks-webhooks-failed
 npx wrangler@4.176.0 deploy
 ```
 
-4. Upload a new Worker `GITHUB_WEBHOOK_SECRET` distinct from Render's and the shared `KODEKS_RELAY_SECRET`. Until both secrets, the `EVENTS` binding and a valid HTTPS `RELAY_URL` are configured, GET requests to `/healthz`, `/backend/healthz` and `/backend/review-healthz` return HTTP 503 with status `misconfigured`. The scheduled handler throws an error, so Cloudflare records a failed run. Verify `/healthz` and a signed `ping` before switching GitHub.
+4. Upload a new Worker `GITHUB_WEBHOOK_SECRET` distinct from Render's and the shared `KODEKS_RELAY_SECRET`. Until both secrets, the `EVENTS` binding, a valid HTTPS `RELAY_URL` (no credentials or whitespace/control characters), and optional `KODEKS_EVAL_REPOSITORY` (if set, must be a trimmed `owner/repo` string; blank, whitespace, non-string, or invalid values fail closed) are configured, GET requests to `/healthz`, `/backend/healthz` and `/backend/review-healthz` return HTTP 503 with status `misconfigured`, `POST /webhook` returns HTTP 503 with status `unavailable`, `scheduled()` throws an error (so Cloudflare records a failed run), and `queue()` retries all messages without calling `fetch`. Verify `/healthz` and a signed `ping` before switching GitHub.
 
 ```bash
 npx wrangler@4.176.0 secret put GITHUB_WEBHOOK_SECRET
@@ -80,3 +82,8 @@ Direct Render ingestion at `https://kodeks-api-fr0d.onrender.com/webhook` remain
 2. Update the GitHub App webhook URL and webhook secret **together** in one save back to `https://kodeks-api-fr0d.onrender.com/webhook` and Render's original `GITHUB_WEBHOOK_SECRET`.
 3. Keep the Cloudflare Worker queue consumer active while `kodeks-webhooks` drains so queued deliveries still reach `/webhook/relay`.
 4. Inspect `kodeks-webhooks-failed` (redelivering from GitHub within 3 days if needed) or disable the Worker only after queue depth reaches zero.
+
+### Evaluation Fencing Deployment and Rollback Ordering
+
+* **Deploy order:** Deploy Render support for `POST /webhook/relay/evaluation` before (or with) enabling `KODEKS_EVAL_REPOSITORY` on the Worker. If `KODEKS_EVAL_REPOSITORY` is active while Render lacks `/webhook/relay/evaluation` (returning `404`), the Worker does **not** fall back to `/webhook/relay` and retries matching `pull_request` messages in `kodeks-webhooks` (up to 36 retries before `kodeks-webhooks-failed`).
+* **Rollback order:** Never remove `KODEKS_EVAL_REPOSITORY` on the Worker or remove `/webhook/relay/evaluation` fencing or legacy guards on Render until **all** pending, retrying, and manual redelivery messages in both Cloudflare Queues (`kodeks-webhooks` and `kodeks-webhooks-failed`) are completely drained and reconciled. Removing `KODEKS_EVAL_REPOSITORY` or `/webhook/relay/evaluation` guards while benchmark deliveries are still queued or redelivering would send them to `/webhook/relay` instead of failing closed.
