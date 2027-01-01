@@ -41,7 +41,7 @@ class RetrievalLimits:
     symbols: int = 8
     tokens: int = 2400
     per_seed: int = 4
-    excerpt_bytes: int = 1600
+    excerpt_bytes: int = 2000
 
     @classmethod
     def configured(cls):
@@ -233,16 +233,34 @@ def _is_comparison_or_filter_use(node,parents):
     return False
 
 
-def _is_serialized_or_consumed(node,field_name,parents):
+def _in_format_expr(node,parents):
     cur=node
-    for _ in range(6):
+    for _ in range(5):
         parent=parents.get(cur)
         if parent is None:
             return False
-        if isinstance(parent,(ast.Return,ast.Dict,ast.Yield)):
+        if isinstance(parent,ast.JoinedStr):
             return True
+        if isinstance(parent,ast.Call) and isinstance(parent.func,ast.Attribute) and parent.func.attr=="format":
+            return True
+        cur=parent
+    return False
+
+
+def _is_serialized_or_consumed(node,field_name,parents):
+    if _in_format_expr(node,parents):
+        return False
+    cur=node
+    for _ in range(6):
+        parent=parents.get(cur)
+        if parent is None or isinstance(parent,ast.JoinedStr):
+            return False
+        if isinstance(parent,(ast.Dict,ast.Yield)):
+            return True
+        if isinstance(parent,ast.Return):
+            return not isinstance(parent.value,ast.JoinedStr)
         if isinstance(parent,ast.Call) and parent.func is not cur:
-            return True
+            return not (isinstance(parent.func,ast.Attribute) and parent.func.attr=="format")
         if isinstance(parent,ast.Assign) and any(
             isinstance(t,ast.Subscript) and isinstance(t.slice,ast.Constant) and t.slice.value==field_name
             for t in parent.targets
@@ -250,6 +268,109 @@ def _is_serialized_or_consumed(node,field_name,parents):
             return True
         cur=parent
     return False
+
+
+def _serializer_methods_for_state_change(sc,cached_texts,file_syms):
+    text=cached_texts.get(sc.rel_file)
+    if not text:
+        return set()
+    try:
+        tree=ast.parse(text)
+    except (SyntaxError,ValueError,RecursionError):
+        return set()
+    mod,_,_,_=module_symbol_bindings(tree,sc.rel_file)
+    ast_fns=_index_functions_in_tree(tree,mod)
+    serializers=set()
+    for sym in file_syms:
+        if sym.id==sc.symbol_id or not sym.id.startswith(f"{sc.class_id}."):
+            continue
+        fn_node=ast_fns.get((sym.id,sym.start_line))
+        if fn_node is None:
+            continue
+        parents={child:parent for parent in ast.walk(fn_node) for child in ast.iter_child_nodes(parent)}
+        for node in _nodes(fn_node):
+            if (isinstance(node,ast.Attribute) and isinstance(node.ctx,ast.Load) and node.attr==sc.field_name
+                    and isinstance(node.value,ast.Name) and node.value.id in {"self","cls"}
+                    and _is_serialized_or_consumed(node,sc.field_name,parents)):
+                serializers.add(sym.id)
+                break
+    return serializers
+
+
+def _var_stored_or_returned(fn_node,var_names,parents):
+    persisted=False
+    returned=False
+    for node in _nodes(fn_node):
+        if not (isinstance(node,ast.Name) and isinstance(node.ctx,ast.Load) and node.id in var_names):
+            continue
+        cur=node
+        for _ in range(5):
+            parent=parents.get(cur)
+            if parent is None or isinstance(parent,ast.JoinedStr):
+                break
+            if isinstance(parent,ast.Assign) and any(
+                isinstance(t,ast.Subscript) for t in parent.targets
+            ) and cur is parent.value:
+                persisted=True
+                break
+            if isinstance(parent,ast.Call) and parent.func is not cur and not (
+                isinstance(parent.func,ast.Attribute) and parent.func.attr=="format"
+            ):
+                persisted=True
+                break
+            if isinstance(parent,ast.Return):
+                returned=True
+                break
+            cur=parent
+    return persisted,returned
+
+
+def _serializer_persistence_hit(fn_node,sc,serializer_ids,compat,callees_of_sym,connected,parents):
+    if not serializer_ids:
+        return None
+    method_by_name={sid.rsplit(".",1)[-1]:sid for sid in serializer_ids}
+    changed_method=sc.symbol_id.rsplit(".",1)[-1]
+    calls_changed_edge=sc.symbol_id in callees_of_sym
+    changed_call_line={}
+    for node in _nodes(fn_node):
+        if (isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute)
+                and node.func.attr==changed_method and isinstance(node.func.value,ast.Name)):
+            changed_call_line.setdefault(node.func.value.id,node.lineno)
+
+    best=None
+    for node in _nodes(fn_node):
+        if not (isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute)
+                and node.func.attr in method_by_name and isinstance(node.func.value,ast.Name)):
+            continue
+        var=node.func.value.id
+        allowed=compat.get(var)
+        if allowed is False:
+            continue
+        ser_id=method_by_name[node.func.attr]
+        if ser_id not in callees_of_sym and not (calls_changed_edge and var in changed_call_line):
+            continue
+        if allowed is not True and not (allowed is None and (connected or var in changed_call_line)):
+            continue
+        parent=parents.get(node)
+        persisted=False
+        returned=False
+        if isinstance(parent,ast.Assign) and node is parent.value:
+            names={t.id for t in parent.targets if isinstance(t,ast.Name)}
+            if names:
+                persisted,returned=_var_stored_or_returned(fn_node,names,parents)
+        elif isinstance(parent,ast.AnnAssign) and node is parent.value and isinstance(parent.target,ast.Name):
+            persisted,returned=_var_stored_or_returned(fn_node,{parent.target.id},parents)
+        elif isinstance(parent,ast.Return):
+            returned=True
+        elif isinstance(parent,ast.Call) and parent.func is not node:
+            persisted=True
+        if persisted or returned:
+            rank=118 if persisted else 108
+            call_ln=changed_call_line.get(var)
+            anchor=call_ln if (call_ln is not None and 0<node.lineno-call_ln<=6) else node.lineno
+            if best is None or rank>best[1]:
+                best=(anchor,rank)
+    return best
 
 
 def _fn_mentions_field(fn_node,field_name):
@@ -278,6 +399,8 @@ def _collect_state_change_candidates(
         )
     file_scores={}
     connected_to_changed=set()
+    callees_by_sym={}
+    serializers_by_sc={}
     resolved_facts=dict(facts)
 
     for sc in changes.state_changes[:4]:
@@ -287,11 +410,17 @@ def _collect_state_change_candidates(
         seed_ids=sorted({sc.symbol_id,*(s.id for s in file_syms if s.id.startswith(f"{sc.class_id}."))})
         incoming1=store.get_neighbors(snapshot,seed_ids,incoming=True,limit=limits.visited*2)
         outgoing1=store.get_neighbors(snapshot,[sc.symbol_id],incoming=False,limit=limits.visited*2)
+        for e in incoming1+outgoing1:
+            callees_by_sym.setdefault(e.from_symbol,set()).add(e.to_symbol)
         caller_ids=list(dict.fromkeys(e.from_symbol for e in incoming1))
         co_callee_edges=store.get_neighbors(snapshot,caller_ids,incoming=False,limit=limits.visited*2) if caller_ids else []
+        for e in co_callee_edges:
+            callees_by_sym.setdefault(e.from_symbol,set()).add(e.to_symbol)
         hop1_ids=sorted((set(caller_ids)|{e.to_symbol for e in outgoing1+co_callee_edges})-set(seed_ids))[:limits.visited]
         hop2_in=store.get_neighbors(snapshot,hop1_ids,incoming=True,limit=limits.visited*2) if hop1_ids else []
         hop2_out=store.get_neighbors(snapshot,hop1_ids,incoming=False,limit=limits.visited*2) if hop1_ids else []
+        for e in hop2_in+hop2_out:
+            callees_by_sym.setdefault(e.from_symbol,set()).add(e.to_symbol)
 
         needed_ids=sorted({*hop1_ids,*(e.from_symbol for e in hop2_in),*(e.to_symbol for e in hop2_out)}-resolved_facts.keys())
         if needed_ids:
@@ -308,6 +437,8 @@ def _collect_state_change_candidates(
                 resolved_facts[s.id]=s
             sibling_ids=[s.id for s in siblings]
             sibling_in=store.get_neighbors(snapshot,sibling_ids,incoming=True,limit=limits.visited*2) if sibling_ids else []
+            for e in sibling_in:
+                callees_by_sym.setdefault(e.from_symbol,set()).add(e.to_symbol)
             extra_ids=sorted({e.from_symbol for e in sibling_in}-resolved_facts.keys())
             if extra_ids:
                 for s in store.get_symbols(repository,symbol_ids=extra_ids,snapshot=snapshot):
@@ -361,6 +492,10 @@ def _collect_state_change_candidates(
     syms_by_file={}
     for sym in resolved_facts.values():
         syms_by_file.setdefault(sym.rel_file,[]).append(sym)
+    for sc in changes.state_changes[:4]:
+        serializers_by_sc[sc]=_serializer_methods_for_state_change(
+            sc,cached_texts,syms_by_file.get(sc.rel_file,())
+        )
     for rel_file in dict.fromkeys(inspect_paths):
         text=cached_texts.get(rel_file)
         if not text:
@@ -400,6 +535,13 @@ def _collect_state_change_candidates(
                 compat=_receiver_compatibility(fn_node,bindings,sc.class_id)
                 class_member=sym.id.startswith(f"{sc.class_id}.")
                 is_connected=sym.id in connected_to_changed or class_member
+                ser_hit=_serializer_persistence_hit(
+                    fn_node,sc,serializers_by_sc.get(sc,()),compat,
+                    callees_by_sym.get(sym.id,()),is_connected,parents,
+                )
+                if ser_hit is not None:
+                    offer(sym.id,"state_field_consumer",1,sc.symbol_id,ser_hit[1],call_line=ser_hit[0])
+                    continue
                 field_hit=None
                 serialized=False
                 for node in _nodes(fn_node):
@@ -407,7 +549,7 @@ def _collect_state_change_candidates(
                         if isinstance(node.value,ast.Name):
                             var=node.value.id
                             allowed=compat.get(var)
-                            if allowed is False:
+                            if allowed is False or _in_format_expr(node,parents):
                                 continue
                             if allowed is True or (allowed is None and is_connected):
                                 field_hit=node

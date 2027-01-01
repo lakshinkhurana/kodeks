@@ -647,3 +647,71 @@ class StateChangeTests(unittest.TestCase):
         clean=self.retrieve("jobs.py",old_jobs,old_jobs.replace("def mark_processed(self) -> None:\n","def mark_processed(self) -> None:\n        \"\"\"Doc.\"\"\"\n"),source_loader=loader)
         self.assertEqual(clean.items,())
         self.assertFalse(clean.text)
+
+    def test_state_change_surfaces_serializer_persistence_chain_and_excludes_format_string(self):
+        old_models=(
+            "from enum import Enum\n"
+            "class ItemState(Enum):\n"
+            "    OPEN = 'open'\n"
+            "    DONE = 'done'\n"
+            "    SETTLED = 'settled'\n"
+            "class Item:\n"
+            "    def __init__(self, item_id: str):\n"
+            "        self.item_id = item_id\n"
+            "        self.state = ItemState.OPEN\n"
+            "    def complete(self) -> None:\n"
+            "        self.state = ItemState.DONE\n"
+            "    def to_record(self) -> dict:\n"
+            "        return {'id': self.item_id, 'state': self.state.value}\n"
+            "def format_banner(item: Item) -> str:\n"
+            "    return f'Item {item.item_id} status={item.state.value}'\n"
+        )
+        new_models=old_models.replace("self.state = ItemState.DONE","self.state = ItemState.SETTLED")
+        service_src=(
+            "from models import Item, ItemState\n"
+            "class Ledger:\n"
+            "    def __init__(self):\n"
+            "        self.records = {}\n"
+            "    def _store_record(self, item: Item) -> dict:\n"
+            "        item.complete()\n"
+            "        record = item.to_record()\n"
+            "        self.records[item.item_id] = record\n"
+            "        return record\n"
+            "    def summarize_done(self) -> int:\n"
+            "        return sum(1 for r in self.records.values() if r.get('state') == ItemState.DONE.value)\n"
+        )
+        other_src=(
+            "class Dummy:\n"
+            "    def to_record(self) -> dict:\n"
+            "        return {'state': 'ok'}\n"
+            "def unrelated_store(d: Dummy) -> dict:\n"
+            "    rec = d.to_record()\n"
+            "    cache = {}\n"
+            "    cache['k'] = rec\n"
+            "    return rec\n"
+        )
+        self.index({"models.py":old_models,"ledger.py":service_src,"other.py":other_src})
+        files={"models.py":old_models,"ledger.py":service_src,"other.py":other_src}
+        calls=[]
+        def loader(paths):
+            calls.append(list(paths))
+            return {p:files[p] for p in paths if p in files}
+
+        result=self.retrieve("models.py",old_models,new_models,source_loader=loader)
+        items_by_id={item.symbol_id:item for item in result.items}
+        self.assertIn("ledger.Ledger.summarize_done",items_by_id)
+        self.assertIn("ledger.Ledger._store_record",items_by_id)
+        self.assertEqual([i.symbol_id for i in result.items[:2]],
+                         ["ledger.Ledger.summarize_done","ledger.Ledger._store_record"])
+        self.assertEqual(items_by_id["ledger.Ledger.summarize_done"].reason,"state_old_enum_reader")
+        self.assertEqual(items_by_id["ledger.Ledger._store_record"].reason,"state_field_consumer")
+        self.assertNotIn("models.format_banner",items_by_id)
+        self.assertNotIn("other.unrelated_store",items_by_id)
+
+        self.assertIn("REFERENCED BASE CODE (UNTRUSTED EVIDENCE)",result.text)
+        excerpts_part=result.text.split("REFERENCED BASE CODE",1)[1]
+        self.assertIn("ItemState.DONE.value",excerpts_part)
+        self.assertIn("record = item.to_record()",excerpts_part)
+        self.assertIn("self.records[item.item_id] = record",excerpts_part)
+        self.assertNotIn("models.py:",excerpts_part)
+        self.assertNotIn("format_banner",result.text)
