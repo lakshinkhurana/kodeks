@@ -4,10 +4,22 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 import re
 
-from arch.graph import analyze_source
+from arch.graph import _Binding, _Locals, _arguments, _import_bindings, _lookup, _module, analyze_source
 from core.diff_parser import changed_files_for_context
+
+
+@dataclass(frozen=True)
+class StateChange:
+    symbol_id: str
+    class_id: str
+    field_name: str
+    enum_class: str
+    old_member: str
+    new_member: str
+    rel_file: str
 
 
 @dataclass
@@ -16,6 +28,8 @@ class ChangeSet:
     head_definitions: set[str] = field(default_factory=set)
     stale_alias_prefixes: set[str] = field(default_factory=set)
     upstream: dict[str, tuple[str, frozenset[str]]] = field(default_factory=dict)
+    exception_contracts: set[str] = field(default_factory=set)
+    state_changes: list[StateChange] = field(default_factory=list)
     downstream: list[tuple[tuple[str,...],str,str,bool]] = field(default_factory=list)
     touched: dict[str, set[int]] = field(default_factory=dict)
     parsed_paths: set[str] = field(default_factory=set)
@@ -133,6 +147,153 @@ def _return_change(before,after,left,right):
     return None
 
 
+def _raise_signatures(nodes):
+    return Counter(_dump(node) for node in nodes if isinstance(node,ast.Raise))
+
+
+def _exception_change(before,after):
+    if _raise_signatures(before)!=_raise_signatures(after):
+        return "exception_contract",frozenset()
+    return None
+
+
+_ENUM_BASES = frozenset({
+    "enum.Enum","enum.IntEnum","enum.StrEnum","enum.Flag","enum.IntFlag","enum.ReprEnum",
+})
+
+
+def module_symbol_bindings(tree,rel_file,classes=None):
+    """Build module import/class bindings and local Enum subclass IDs."""
+    mod=_module(Path(rel_file),Path("."))
+    package=mod if rel_file.endswith("/__init__.py") or rel_file=="__init__.py" else mod.rpartition(".")[0]
+    bindings={}
+    local_classes={}
+    inferred_classes={}
+    for stmt in tree.body:
+        if isinstance(stmt,(ast.Import,ast.ImportFrom)):
+            bindings.update(_import_bindings(stmt,package))
+        elif isinstance(stmt,ast.ClassDef):
+            cls_id=f"{mod}.{stmt.name}"
+            if classes is None:
+                inferred_classes[cls_id]=[
+                    b.target if (b:=_lookup(base,bindings,{})) and b.kind=="name" else None
+                    for base in stmt.bases
+                ]
+            bindings[stmt.name]=_Binding(cls_id)
+            local_classes[stmt.name]=cls_id
+    class_bases=classes if classes is not None else inferred_classes
+    enum_classes=set()
+    changed=True
+    while changed:
+        changed=False
+        for cls_id,bases in class_bases.items():
+            if cls_id not in enum_classes and any(b in _ENUM_BASES or b in enum_classes for b in bases if b):
+                enum_classes.add(cls_id)
+                changed=True
+    return mod,bindings,local_classes,enum_classes
+
+
+def fn_local_names(fn_node):
+    locals_set={arg.arg for arg in _arguments(fn_node)}
+    loc=_Locals()
+    for stmt in fn_node.body:
+        loc.visit(stmt)
+    locals_set.update(loc.names)
+    return locals_set
+
+
+def resolve_enum_member(node,bindings,local_classes,enum_classes,locals_set,*,allow_value_attr=False):
+    """Resolve Class.MEMBER (and optional .value wrapper) from static bindings."""
+    if allow_value_attr and isinstance(node,ast.Attribute) and node.attr=="value":
+        node=node.value
+    if not isinstance(node,ast.Attribute) or not isinstance(node.attr,str):
+        return None
+    member=node.attr
+    if member.startswith("_"):
+        return None
+    parts=[]
+    cur=node.value
+    while isinstance(cur,ast.Attribute):
+        parts.append(cur.attr)
+        cur=cur.value
+    if not isinstance(cur,ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    root=parts[0]
+    if root in locals_set:
+        return None
+    bound=bindings.get(root)
+    if bound is None or bound.kind!="name":
+        return None
+    owner_cls=".".join((bound.target,*parts[1:]))
+    if len(parts)==1 and root in local_classes:
+        return (owner_cls,member) if owner_cls in enum_classes else None
+    if not (member.isupper() and any(ch.isalpha() for ch in member)):
+        return None
+    return owner_cls,member
+
+
+def _field_enum_writes(fn_node,fn_meta,bindings,local_classes,enum_classes):
+    if not fn_meta or not fn_meta.get("class_name") or "staticmethod" in fn_meta.get("decorators",()):
+        return {}
+    positional=fn_node.args.posonlyargs+fn_node.args.args
+    if not positional or positional[0].arg not in {"self","cls"}:
+        return {}
+    receiver=positional[0].arg
+    locals_set=fn_local_names(fn_node)-{receiver}
+    writes={}
+    for node in _nodes(fn_node):
+        if isinstance(node,ast.Assign):
+            targets,value=node.targets,node.value
+        elif isinstance(node,ast.AnnAssign) and node.value is not None:
+            targets,value=[node.target],node.value
+        elif isinstance(node,ast.AugAssign):
+            t=node.target
+            if isinstance(t,ast.Attribute) and isinstance(t.value,ast.Name) and t.value.id==receiver:
+                writes[t.attr]=None
+            continue
+        elif isinstance(node,ast.Delete):
+            for t in node.targets:
+                if isinstance(t,ast.Attribute) and isinstance(t.value,ast.Name) and t.value.id==receiver:
+                    writes[t.attr]=None
+            continue
+        else:
+            continue
+        matching=[t.attr for t in targets
+                  if isinstance(t,ast.Attribute) and isinstance(t.value,ast.Name) and t.value.id==receiver]
+        if not matching:
+            continue
+        if len(targets)!=1:
+            for attr in matching:
+                writes[attr]=None
+            continue
+        attr=matching[0]
+        resolved=resolve_enum_member(value,bindings,local_classes,enum_classes,locals_set)
+        if resolved is None:
+            writes[attr]=None
+        elif writes.get(attr,set()) is not None:
+            writes.setdefault(attr,set()).add(resolved)
+    return writes
+
+
+def _record_state_changes(changes,identity,left,right,old_meta,new_meta,old_ctx,new_ctx,rel_file):
+    old_writes=_field_enum_writes(left,old_meta,*old_ctx)
+    new_writes=_field_enum_writes(right,new_meta,*new_ctx)
+    class_id=identity.rpartition(".")[0]
+    for field_name in sorted(old_writes.keys()&new_writes.keys()):
+        old_vals,new_vals=old_writes[field_name],new_writes[field_name]
+        if not old_vals or not new_vals:
+            continue
+        old_only,new_only=old_vals-new_vals,new_vals-old_vals
+        if len(old_only)==1 and len(new_only)==1:
+            (old_enum,old_member),(new_enum,new_member)=next(iter(old_only)),next(iter(new_only))
+            if old_enum==new_enum and old_member!=new_member:
+                changes.state_changes.append(
+                    StateChange(identity,class_id,field_name,old_enum,old_member,new_member,rel_file)
+                )
+
+
 def _predicate_sites(before,after,nodes,sites):
     old=[node.test for node in before if isinstance(node,(ast.If,ast.While,ast.IfExp,ast.Assert))]
     new=[node.test for node in after if isinstance(node,(ast.If,ast.While,ast.IfExp,ast.Assert))]
@@ -192,6 +353,11 @@ def analyze_changes(diff: str, sources: dict[str,tuple[str | None,str | None]]) 
         old_sites={f["id"]:f["call_sites"] for f in before["functions"]}
         new_sites={f["id"]:f["call_sites"] for f in after["functions"]}
         old_classes,new_classes=before["classes"],after["classes"]
+        old_funcs={f["id"]:f for f in before["functions"]}
+        new_funcs={f["id"]:f for f in after["functions"]}
+        _,b_bind,b_local,b_enum=module_symbol_bindings(before["tree"],path,old_classes)
+        _,a_bind,a_local,a_enum=module_symbol_bindings(after["tree"],path,new_classes)
+        old_ctx,new_ctx=(b_bind,b_local,b_enum),(a_bind,a_local,a_enum)
         changes.head_definitions.update(revised)
         for old_map,new_map in ((old_classes,new_classes),(before["exports"],after["exports"])):
             changes.stale_alias_prefixes.update(key for key in old_map.keys() | new_map.keys()
@@ -217,10 +383,16 @@ def analyze_changes(diff: str, sources: dict[str,tuple[str | None,str | None]]) 
             elif left is not None and right is not None:
                 before_nodes,after_nodes=list(_nodes(left)),list(_nodes(right))
                 old_signature,new_signature=_signature(left),_signature(right)
+                if _exception_change(before_nodes,after_nodes):
+                    changes.exception_contracts.add(identity)
                 if old_signature!=new_signature:
                     changes.upstream[identity]=("signature",_renamed_keywords(left,right,old_signature,new_signature))
                 elif impact:=_return_change(left,right,before_nodes,after_nodes):
                     changes.upstream[identity]=impact
+                elif identity in changes.exception_contracts:
+                    changes.upstream[identity]=("exception_contract",frozenset())
+                _record_state_changes(changes,identity,left,right,old_funcs.get(identity),new_funcs.get(identity),
+                                      old_ctx,new_ctx,path)
                 _append_calls(changes,_predicate_sites(before_nodes,after_nodes,after_nodes,new_calls),
                               "changed_guard",identity,new_classes)
             _append_calls(changes,removed,"removed_or_modified_call",identity,old_classes)
